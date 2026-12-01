@@ -143,17 +143,22 @@ window.__ModuleLoader__.load({
         };
       }, []);
 
+      // 只同步设置表单字段，不动 status。
+      // 安装向导的 detect 返回 {ready,deps,missing,config}，只需更新配置表单；
+      // 若用它覆盖 status 会丢掉 installed/version，导致状态栏误显示"未检测到 VoxCPM"。
+      const applyConfig = useCallback(function (c) {
+        if (!c) return;
+        if (c.cliPath) setCliPath(c.cliPath);
+        if (c.modelDir) setModelDir(c.modelDir);
+        if (c.baseLmFile) setBaseLmFile(c.baseLmFile);
+        if (c.acousticFile) setAcousticFile(c.acousticFile);
+        if (c.device) setDevice(c.device === 'auto' ? 'cpu' : c.device);
+      }, []);
+
       const applyStatus = useCallback(function (data) {
         setStatus(data);
-        const c = data && data.config;
-        if (c) {
-          if (c.cliPath) setCliPath(c.cliPath);
-          if (c.modelDir) setModelDir(c.modelDir);
-          if (c.baseLmFile) setBaseLmFile(c.baseLmFile);
-          if (c.acousticFile) setAcousticFile(c.acousticFile);
-          if (c.device) setDevice(c.device === 'auto' ? 'cpu' : c.device);
-        }
-      }, []);
+        applyConfig(data && data.config);
+      }, [applyConfig]);
 
       const refreshStatus = useCallback(async function () {
         setChecking(true);
@@ -180,14 +185,14 @@ window.__ModuleLoader__.load({
           const data = await response.json();
           if (!cancelRef.current) {
             setSetupData(data);
-            if (data && data.config) applyStatus(data.config);
+            if (data && data.config) applyConfig(data.config);
           }
         } catch (e) {
           if (!cancelRef.current) setInstallMsg('检测失败：' + String((e && e.message) || e));
         } finally {
           if (!cancelRef.current) setDetecting(false);
         }
-      }, [applyStatus]);
+      }, [applyConfig]);
 
       // Auto-detect the first time the wizard tab is opened.
       useEffect(function () {
