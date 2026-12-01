@@ -59,12 +59,11 @@ window.__ModuleLoader__.load({
     );
 
     async function post(body) {
-      const response = await fetch(ROUTE, {
+      return fetch(ROUTE, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body),
       });
-      return response;
     }
 
     function fileToBase64(file) {
@@ -111,9 +110,7 @@ window.__ModuleLoader__.load({
       const [refFile, setRefFile] = useState(null);        // {name, base64}
       const [promptText, setPromptText] = useState('');
       const [cfgValue, setCfgValue] = useState(2.0);
-      const [steps, setSteps] = useState(10);
-      const [normalize, setNormalize] = useState(false);
-      const [denoise, setDenoise] = useState(false);
+      const [timesteps, setTimesteps] = useState(10);
       const [generating, setGenerating] = useState(false);
       const [message, setMessage] = useState('');
       const [audioUrl, setAudioUrl] = useState(null);
@@ -124,10 +121,16 @@ window.__ModuleLoader__.load({
       const [modelDir, setModelDir] = useState('');
       const [baseLmFile, setBaseLmFile] = useState('VoxCPM2-BaseLM-Q8_0.gguf');
       const [acousticFile, setAcousticFile] = useState('VoxCPM2-Acoustic-F16.gguf');
-      const [device, setDevice] = useState('auto');
-      const [threads, setThreads] = useState('4');
+      const [device, setDevice] = useState('cpu');
       const [saving, setSaving] = useState(false);
       const [saveMsg, setSaveMsg] = useState('');
+
+      // setup wizard state
+      const [setupData, setSetupData] = useState(null);    // {ready, deps, missing, config}
+      const [detecting, setDetecting] = useState(false);
+      const [installState, setInstallState] = useState(null); // {status,currentStep,logs,error,progress,...}
+      const [installing, setInstalling] = useState(false);
+      const [installMsg, setInstallMsg] = useState('');
 
       const fileInputRef = useRef(null);
       const cancelRef = useRef(false);
@@ -148,8 +151,7 @@ window.__ModuleLoader__.load({
           if (c.modelDir) setModelDir(c.modelDir);
           if (c.baseLmFile) setBaseLmFile(c.baseLmFile);
           if (c.acousticFile) setAcousticFile(c.acousticFile);
-          if (c.device) setDevice(c.device);
-          if (c.threads) setThreads(c.threads);
+          if (c.device) setDevice(c.device === 'auto' ? 'cpu' : c.device);
         }
       }, []);
 
@@ -169,6 +171,78 @@ window.__ModuleLoader__.load({
       }, [applyStatus]);
 
       useEffect(function () { refreshStatus(); }, [refreshStatus]);
+
+      const runDetect = useCallback(async function () {
+        setDetecting(true);
+        setInstallMsg('');
+        try {
+          const response = await post({ action: 'detect' });
+          const data = await response.json();
+          if (!cancelRef.current) {
+            setSetupData(data);
+            if (data && data.config) applyStatus(data.config);
+          }
+        } catch (e) {
+          if (!cancelRef.current) setInstallMsg('检测失败：' + String((e && e.message) || e));
+        } finally {
+          if (!cancelRef.current) setDetecting(false);
+        }
+      }, [applyStatus]);
+
+      // Auto-detect the first time the wizard tab is opened.
+      useEffect(function () {
+        if (tab === 'setup' && !setupData && !detecting) runDetect();
+      }, [tab, setupData, detecting, runDetect]);
+
+      const startInstall = useCallback(async function (steps) {
+        setInstalling(true);
+        setInstallMsg('正在启动安装…');
+        try {
+          const response = await post({ action: 'installStart', steps: steps || [] });
+          const data = await response.json();
+          if (!cancelRef.current) {
+            if (data && data.ok) {
+              setInstallState(data.job);
+              setInstallMsg('安装已在后台启动，正在执行…');
+            } else {
+              setInstallMsg('启动失败：' + ((data && data.error) || '未知错误'));
+              setInstalling(false);
+            }
+          }
+        } catch (e) {
+          if (!cancelRef.current) {
+            setInstallMsg('启动失败：' + String((e && e.message) || e));
+            setInstalling(false);
+          }
+        }
+      }, []);
+
+      // Poll install progress while a job is running.
+      useEffect(function () {
+        if (!installing) return undefined;
+        let alive = true;
+        const tick = async function () {
+          try {
+            const response = await post({ action: 'installStatus' });
+            const data = await response.json();
+            if (!alive || cancelRef.current) return;
+            setInstallState(data);
+            if (data && (data.status === 'done' || data.status === 'failed')) {
+              setInstalling(false);
+              if (data.status === 'done') {
+                setInstallMsg('✓ 安装完成。点上方「重新检测」确认状态。');
+                refreshStatus();
+                setSetupData(null); // force next wizard open to re-detect
+              } else {
+                setInstallMsg('✗ 安装失败：' + (data.error || '未知错误'));
+              }
+            }
+          } catch (e) { /* transient: keep polling */ }
+        };
+        tick();
+        const id = setInterval(tick, 1500);
+        return function () { alive = false; clearInterval(id); };
+      }, [installing, refreshStatus]);
 
       const onPickFile = useCallback(async function (e) {
         const file = e && e.target && e.target.files && e.target.files[0];
@@ -199,7 +273,7 @@ window.__ModuleLoader__.load({
             action: 'generate',
             text: finalText,
             cfgValue: cfgValue,
-            timesteps: steps,  // CLI uses --timesteps, not --steps
+            timesteps: timesteps,
           };
           if (tab === 'clone') {
             body.refAudioBase64 = refFile.base64;
@@ -229,31 +303,28 @@ window.__ModuleLoader__.load({
         } finally {
           if (!cancelRef.current) setGenerating(false);
         }
-      }, [text, style, tab, refFile, promptText, cfgValue, steps]);
+      }, [text, style, tab, refFile, promptText, cfgValue, timesteps]);
 
       const saveSettings = useCallback(async function () {
         setSaving(true);
         setSaveMsg('保存中…');
         try {
-          const response = await post({
-            action: 'saveConfig',
-            config: {
-              cliPath: cliPath.trim() || '/usr/local/bin/voxcpm2',
-              modelDir: modelDir.trim() || '',
-              baseLmFile: baseLmFile.trim() || 'VoxCPM2-BaseLM-Q8_0.gguf',
-              acousticFile: acousticFile.trim() || 'VoxCPM2-Acoustic-F16.gguf',
-              device: device,
-              threads: threads.trim() || '4',
-            },
-          });
+          const config = {};
+          if (cliPath.trim()) config.cliPath = cliPath.trim();
+          if (modelDir.trim()) config.modelDir = modelDir.trim();
+          if (baseLmFile.trim()) config.baseLmFile = baseLmFile.trim();
+          if (acousticFile.trim()) config.acousticFile = acousticFile.trim();
+          config.device = device;
+          const response = await post({ action: 'saveConfig', config: config });
           const data = await response.json();
           setSaveMsg(data && data.ok ? '设置已保存。下次生成即生效。' : ('保存失败：' + ((data && data.error) || '未知错误')));
+          if (data && data.config) applyStatus(Object.assign({}, status || {}, { config: data.config }));
         } catch (err) {
           setSaveMsg('保存失败：' + String((err && err.message) || err));
         } finally {
           setSaving(false);
         }
-      }, [cliPath, modelDir, baseLmFile, acousticFile, device, threads]);
+      }, [cliPath, modelDir, baseLmFile, acousticFile, device, status, applyStatus]);
 
       const installed = !!(status && status.installed);
 
@@ -270,16 +341,20 @@ window.__ModuleLoader__.load({
           style: { fontSize: '12px', fontWeight: 600, color: installed ? '#2e7d32' : '#c62828' },
         }, checking ? '正在检查安装…' : (installed ? ('已就绪 · VoxCPM ' + (status.version || '')) : '未检测到 VoxCPM')),
         h('button', { onClick: refreshStatus, disabled: checking, style: Object.assign({}, ghostBtn, { padding: '3px 8px', fontSize: '11px' }) }, '重新检测'),
+        !checking && !installed ? h('button', {
+          onClick: function () { setTab('setup'); },
+          style: Object.assign({}, ghostBtn, { padding: '3px 8px', fontSize: '11px', borderColor: '#a78bfa', color: '#a78bfa' }),
+        }, '打开安装向导') : null,
         !checking && !installed ? h('span', { style: { flex: '1 1 100%', fontSize: '11px', opacity: 0.75, lineHeight: 1.5 } },
-          status && status.reason ? status.reason : '请在本机编译 llama.cpp-omni 并下载 GGUF 权重（见「设置」提示）。'
+          status && status.reason ? status.reason : '请用「安装向导」一键安装，或在「设置」手动确认路径。'
         ) : null
       );
 
+      const TAB_LABELS = { design: '音色设计', clone: '声音克隆', setup: '安装向导', settings: '设置' };
       const tabBar = h('div', {
         key: 'tabs',
-        style: { display: 'flex', gap: '4px', borderBottom: '1px solid rgba(128,128,128,0.3)' },
-      }, ['design', 'clone', 'settings'].map(function (k) {
-        const labels = { design: '音色设计', clone: '声音克隆', settings: '设置' };
+        style: { display: 'flex', gap: '4px', borderBottom: '1px solid rgba(128,128,128,0.3)', flexWrap: 'wrap' },
+      }, ['design', 'clone', 'setup', 'settings'].map(function (k) {
         const active = tab === k;
         return h('button', {
           key: k,
@@ -290,7 +365,7 @@ window.__ModuleLoader__.load({
             border: 'none', borderBottom: active ? '2px solid #a78bfa' : '2px solid transparent',
             cursor: 'pointer',
           },
-        }, labels[k]);
+        }, TAB_LABELS[k]);
       }));
 
       // ---- Voice design / clone shared controls ----
@@ -336,21 +411,14 @@ window.__ModuleLoader__.load({
           })
         ),
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
-          h('label', { style: { fontSize: '12px', opacity: 0.9 } }, '推理步数：' + steps),
+          h('label', { style: { fontSize: '12px', opacity: 0.9 } }, '推理步数：' + timesteps),
           h('input', {
-            type: 'range', min: '4', max: '30', step: '1', value: steps,
-            onChange: function (e) { setSteps(Number(e.target.value)); },
+            type: 'range', min: '4', max: '30', step: '1', value: timesteps,
+            onChange: function (e) { setTimesteps(Number(e.target.value)); },
             style: { flex: 1, accentColor: '#7c3aed' },
           })
         ),
-        h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', opacity: 0.9 } },
-          h('input', { type: 'checkbox', checked: normalize, onChange: function (e) { setNormalize(e.target.checked); } }),
-          '文本规范化（数字/日期）'
-        ),
-        h('label', { style: { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px', opacity: 0.9 } },
-          h('input', { type: 'checkbox', checked: denoise, onChange: function (e) { setDenoise(e.target.checked); } }),
-          '参考音频降噪'
-        )
+        h('div', { style: hintStyle }, '步数越小越快：4 步约 20 秒，10 步约 40–60 秒（纯 CPU，短句）。')
       );
 
       const actionRow = h('div', {
@@ -379,18 +447,6 @@ window.__ModuleLoader__.load({
         }, '下载 WAV')
       ) : null;
 
-      const helpCard = h('details', { key: 'help', style: { fontSize: '12px', opacity: 0.8 } },
-        h('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, '使用说明'),
-        h('div', { style: { marginTop: '8px', lineHeight: 1.7 } },
-          h('p', { style: { margin: '0 0 6px' } }, '1) 安装：编译 llama.cpp-omni 并编译出 voxcpm2 二进制（见面板「设置」提示）。'),
-          h('p', { style: { margin: '0 0 6px' } }, '2) 下载 GGUF 权重：从 https://huggingface.co/DennisHuang648/VoxCPM2-GGUF 下载 VoxCPM2-BaseLM-Q8_0.gguf + VoxCPM2-Acoustic-F16.gguf 到同一目录。'),
-          h('p', { style: { margin: '0 0 6px' } }, '3) 在面板「设置」里填 CLI 路径与模型目录，点「保存设置」，再点「重新检测」。'),
-          h('p', { style: { margin: '0 0 6px' } }, '4) 音色设计：输入文本，可加 (风格) 前缀控制声音。'),
-          h('p', { style: { margin: '0 0 6px' } }, '5) 克隆你的声音：切到「声音克隆」，选一段 5–30 秒干净人声；填精确转写可开启 Hi-Fi 最高保真。'),
-          h('p', { style: { margin: 0 } }, '所有生成都在本机完成——不上传云端，无需 API Key。')
-        )
-      );
-
       const synthesisPane = h('div', { key: 'synth', style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
         textCard,
         tab === 'clone' ? refCard : null,
@@ -399,24 +455,122 @@ window.__ModuleLoader__.load({
         audioCard
       );
 
+      // ---- setup wizard pane ----
+      const DEP_LABELS = {
+        git: 'git（版本控制）',
+        cmake: 'cmake（≥ 3.21，用于编译）',
+        curl: 'curl（下载模型）',
+        cli: 'voxcpm2-cli（推理程序）',
+        baseLm: 'BaseLM GGUF（语言模型）',
+        acoustic: 'Acoustic GGUF（声码器）',
+      };
+      const depRows = setupData && setupData.deps ? Object.keys(DEP_LABELS).map(function (k) {
+        const d = setupData.deps[k] || {};
+        const ok = !!d.ok;
+        return h('div', {
+          key: k,
+          style: { display: 'flex', gap: '8px', alignItems: 'flex-start', padding: '4px 0', fontSize: '12px' },
+        },
+          h('span', { style: { color: ok ? '#2e7d32' : '#c62828', fontWeight: 700, width: '16px', flexShrink: 0 } }, ok ? '✓' : '✗'),
+          h('div', { style: { flex: 1, minWidth: 0 } },
+            h('div', { style: { fontWeight: 600 } }, DEP_LABELS[k]),
+            h('div', { style: { opacity: 0.65, fontSize: '11px', wordBreak: 'break-all', lineHeight: 1.5 } }, d.detail || '')
+          )
+        );
+      }) : null;
+
+      const missingSteps = setupData && setupData.missing ? (function () {
+        const s = [];
+        if (setupData.missing.indexOf('models') >= 0) s.push('models');
+        if (setupData.missing.indexOf('cli') >= 0) s.push('cli');
+        return s;
+      })() : [];
+
+      const needTooling = setupData && setupData.missing && (setupData.missing.indexOf('git') >= 0 || setupData.missing.indexOf('cmake') >= 0 || setupData.missing.indexOf('curl') >= 0);
+
+      const progressCard = installState && installState.progress ? h('div', { key: 'progress', style: cardStyle },
+        h('label', { style: labelStyle }, '下载进度'),
+        h('div', { style: { fontSize: '12px', opacity: 0.85 } }, 'BaseLM GGUF：' + installState.progress.baseLm + '%'),
+        h('div', { style: { height: '6px', borderRadius: '3px', background: 'rgba(128,128,128,0.2)', overflow: 'hidden' } },
+          h('div', { style: { height: '100%', width: (installState.progress.baseLm || 0) + '%', background: '#7c3aed' } })),
+        h('div', { style: { fontSize: '12px', opacity: 0.85, marginTop: '6px' } }, 'Acoustic GGUF：' + installState.progress.acoustic + '%'),
+        h('div', { style: { height: '6px', borderRadius: '3px', background: 'rgba(128,128,128,0.2)', overflow: 'hidden' } },
+          h('div', { style: { height: '100%', width: (installState.progress.acoustic || 0) + '%', background: '#7c3aed' } }))
+      ) : null;
+
+      const logCard = installState && installState.logs && installState.logs.length ? h('div', { key: 'logs', style: cardStyle },
+        h('label', { style: labelStyle }, '安装日志' + (installState.currentStep ? (' · 当前：' + installState.currentStep) : '')),
+        h('pre', {
+          style: {
+            margin: 0, maxHeight: '180px', overflow: 'auto', fontSize: '11px',
+            lineHeight: 1.5, whiteSpace: 'pre-wrap', wordBreak: 'break-all', opacity: 0.8,
+          },
+        }, installState.logs.slice(-40).join('\n'))
+      ) : null;
+
+      const setupPane = h('div', { key: 'setup', style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
+        h('div', { style: cardStyle },
+          h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+            h('label', { style: labelStyle, marginBottom: 0 }, '本机环境检测'),
+            h('button', { onClick: runDetect, disabled: detecting, style: Object.assign({}, ghostBtn, { padding: '3px 8px', fontSize: '11px' }) }, detecting ? '检测中…' : '重新检测')
+          ),
+          setupData ? h('div', {},
+            h('div', {
+              style: {
+                fontSize: '12px', fontWeight: 600,
+                color: setupData.ready ? '#2e7d32' : '#c62828', marginBottom: '6px',
+              },
+            }, setupData.ready ? '✓ 全部就绪，可直接生成语音' : '✗ 尚缺组件，请用下方按钮安装'),
+            depRows
+          ) : h('div', { style: hintStyle }, '点「重新检测」查看 git / cmake / curl / CLI / 模型的安装状态。')
+        ),
+        needTooling ? h('div', {
+          style: {
+            padding: '10px', borderRadius: '8px', fontSize: '12px', lineHeight: 1.6,
+            background: 'rgba(198,40,40,0.08)', border: '1px solid rgba(198,40,40,0.35)',
+          },
+        }, '缺少 git / cmake / curl：请先在本机安装它们（macOS: xcode-select --install 与 brew install cmake curl），再回来检测。') : null,
+        h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
+          h('button', {
+            onClick: function () { startInstall(missingSteps.length ? missingSteps : ['models', 'cli']); },
+            disabled: installing || !setupData,
+            style: primaryBtn(installing || !setupData),
+          }, installing ? '安装中…' : '一键安装缺失组件'),
+          h('button', {
+            onClick: function () { startInstall(['models']); },
+            disabled: installing, style: ghostBtn,
+          }, '下载/补全模型'),
+          h('button', {
+            onClick: function () { startInstall(['cli']); },
+            disabled: installing, style: ghostBtn,
+          }, '编译 CLI')
+        ),
+        installMsg ? h('div', { style: { fontSize: '12px', opacity: 0.85, lineHeight: 1.5 } }, installMsg) : null,
+        progressCard,
+        logCard,
+        h('div', { style: hintStyle },
+          '说明：模型约 3.3 GB（BaseLM Q8_0 + Acoustic F16），从 Hugging Face 下载，支持断点续传；CLI 从 GitHub 拉取源码后用 cmake 编译。全程在本机执行，不消耗对话 token。'
+        )
+      );
+
       const settingsPane = h('div', { key: 'set', style: { display: 'flex', flexDirection: 'column', gap: '12px' } },
         h('div', { style: cardStyle },
           h('label', { style: labelStyle }, 'voxcpm2 CLI 路径'),
           h('input', {
             className: 'vox-in', type: 'text', value: cliPath,
             onChange: function (e) { setCliPath(e.target.value); },
-            placeholder: '例如 /usr/local/bin/voxcpm2', style: { width: '100%' },
+            placeholder: '例如 ~/llama.cpp-omni/build/bin/voxcpm2-cli', style: { width: '100%' },
           }),
-          h('div', { style: hintStyle }, 'llama.cpp-omni 编译出的 voxcpm2 二进制路径（如 /usr/local/bin/voxcpm2）。')
+          h('div', { style: hintStyle }, 'llama.cpp-omni 编译出的 voxcpm2-cli 二进制路径。')
         ),
         h('div', { style: cardStyle },
           h('label', { style: labelStyle }, 'GGUF 模型目录'),
           h('input', {
             className: 'vox-in', type: 'text', value: modelDir,
             onChange: function (e) { setModelDir(e.target.value); },
-            placeholder: '例如 /Users/wind/.voxcpm/models', style: { width: '100%' },
+            placeholder: '例如 ~/.voxcpm/models', style: { width: '100%' },
           }),
-          h('div', { style: hintStyle }, '放置 BaseLM 与 Acoustic GGUF 权重的目录。下载自 https://huggingface.co/DennisHuang648/VoxCPM2-GGUF')
+          h('div', { style: hintStyle }, '放置 BaseLM 与 Acoustic GGUF 权重的目录。')
         ),
         h('div', { style: cardStyle },
           h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
@@ -437,31 +591,34 @@ window.__ModuleLoader__.load({
               })
             )
           ),
-          h('div', { style: hintStyle }, 'BaseLM（推荐 Q8_0 量化）+ Acoustic 必须成对存在。默认各约 1.6 GB 与 1.7 GB。')
+          h('div', { style: hintStyle }, 'BaseLM（推荐 Q8_0 量化）+ Acoustic 必须成对存在，默认各约 1.6 GB 与 1.7 GB。')
         ),
         h('div', { style: cardStyle },
-          h('div', { style: { display: 'flex', gap: '12px', alignItems: 'center' } },
-            h('label', { style: labelStyle }, '设备：'),
-            h('select', {
-              className: 'vox-in', value: device,
-              onChange: function (e) { setDevice(e.target.value); },
-              style: { width: 150 },
-            },
-              h('option', { value: 'auto' }, '自动'),
-              h('option', { value: 'cpu' }, 'CPU'),
-              h('option', { value: 'metal' }, 'Metal（Apple Silicon）')
-            ),
-            h('label', { style: labelStyle }, '线程数：'),
-            h('input', {
-              className: 'vox-in', type: 'number', value: threads,
-              onChange: function (e) { setThreads(e.target.value); },
-              style: { width: 80 },
-            })
-          )
+          h('label', { style: labelStyle }, '运行设备'),
+          h('select', {
+            className: 'vox-in', value: device,
+            onChange: function (e) { setDevice(e.target.value); },
+            style: { width: 200 },
+          },
+            h('option', { value: 'cpu' }, 'CPU（稳定，推荐）'),
+            h('option', { value: 'metal' }, 'Metal（Apple Silicon）')
+          ),
+          h('div', { style: hintStyle }, 'Intel Mac 只能用 CPU；Metal 模式在 Intel Mac 上会崩溃，请勿选择。')
         ),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
           h('button', { onClick: saveSettings, disabled: saving, style: primaryBtn(saving) }, saving ? '保存中…' : '保存设置'),
           saveMsg ? h('span', { style: { fontSize: '12px', opacity: 0.85 } }, saveMsg) : null
+        )
+      );
+
+      const helpCard = h('details', { key: 'help', style: { fontSize: '12px', opacity: 0.8 } },
+        h('summary', { style: { cursor: 'pointer', fontWeight: 600 } }, '使用说明'),
+        h('div', { style: { marginTop: '8px', lineHeight: 1.7 } },
+          h('p', { style: { margin: '0 0 6px' } }, '1) 首次使用：打开「安装向导」→ 点「一键安装缺失组件」，自动下载模型并编译 CLI。'),
+          h('p', { style: { margin: '0 0 6px' } }, '2) 完成后点「重新检测」，状态显示「已就绪」即可生成。'),
+          h('p', { style: { margin: '0 0 6px' } }, '3) 音色设计：输入文本，可加 (风格) 前缀控制声音。'),
+          h('p', { style: { margin: '0 0 6px' } }, '4) 克隆你的声音：切到「声音克隆」，选一段 5–30 秒干净人声；填精确转写可开启 Hi-Fi 最高保真。'),
+          h('p', { style: { margin: 0 } }, '所有生成都在本机完成——不上传云端，无需 API Key，不消耗对话 token。')
         )
       );
 
@@ -492,7 +649,7 @@ window.__ModuleLoader__.load({
         ),
         statusBar,
         tabBar,
-        tab === 'settings' ? settingsPane : synthesisPane,
+        tab === 'setup' ? setupPane : (tab === 'settings' ? settingsPane : synthesisPane),
         helpCard
       );
     }

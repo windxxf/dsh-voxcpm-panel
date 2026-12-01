@@ -5,16 +5,17 @@
  *   Build: https://github.com/tc-mb/llama.cpp-omni  (target: voxcpm2-cli)
  *   Models : HF DennisHuang648/VoxCPM2-GGUF (BaseLM Q8_0 + Acoustic F16)
  *
- * Registers POST `/api/voxcpm` via the Host `connection.fetch.register` service
- * (the same mechanism as dsh-nvidia-models-panel). The browser sidebar panel
- * posts to this route; inference runs LOCALLY via `subprocess.spawn`.
+ * Registers POST `/api/voxcpm` via the Host `connection.fetch.register` service.
+ * The browser sidebar panel posts to this route; inference runs LOCALLY via
+ * `subprocess.spawn`. The setup wizard (detect / installStart / installStatus)
+ * uses the same subprocess service to clone+build the CLI and download GGUFs.
  *
  * NOTE: On Intel Mac (no usable Metal), `--cpu --n-gpu-layers 0` is REQUIRED:
  * the CLI's `--cpu` alone does NOT disable Metal for the llama.cpp BaseLM
  * (its n_gpu_layers defaults to -1), which crashes at ggml_metal_get_tensor_async.
  */
 
-import { readFile, writeFile, mkdir, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, unlink, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -22,15 +23,24 @@ export const inject = ['commands', 'subprocess'];
 
 const ROUTE = '/api/voxcpm';
 const CONFIG_PATH = join(homedir(), '.voxcpm', 'config.json');
+const INSTALL_STATE_PATH = join(homedir(), '.voxcpm', 'install-state.json');
 
 const DEFAULTS = {
-  cliPath: '/Users/wind/llama.cpp-omni/build/bin/voxcpm2-cli',
+  cliPath: join(homedir(), 'llama.cpp-omni', 'build', 'bin', 'voxcpm2-cli'),
   modelDir: join(homedir(), '.voxcpm', 'models'),
   baseLmFile: 'VoxCPM2-BaseLM-Q8_0.gguf',
   acousticFile: 'VoxCPM2-Acoustic-F16.gguf',
   device: 'cpu',    // cpu | metal — CPU is stable on Intel Mac
   timesteps: '10',  // CFM inference timesteps (4–30)
   cfgValue: '2.0',  // CFG scale (1.0–3.0)
+};
+
+// Known exact byte sizes of the two GGUF files — used for integrity + progress.
+const MODEL_SIZES = { baseLm: 1727309920, acoustic: 1825096352 };
+const URLS = {
+  baseLm: 'https://huggingface.co/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-BaseLM-Q8_0.gguf',
+  acoustic: 'https://huggingface.co/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-Acoustic-F16.gguf',
+  repo: 'https://github.com/tc-mb/llama.cpp-omni.git',
 };
 
 let cfg = Object.assign({}, DEFAULTS);
@@ -107,6 +117,256 @@ function collectText(handle, stream) {
   } catch (e) { return ''; }
 }
 
+// --------------------------- file / shell helpers ---------------------------
+
+async function fileSize(p) {
+  try { const s = await stat(p); return s.isFile() ? s.size : 0; } catch (e) { return 0; }
+}
+
+function shellQuote(p) {
+  return "'" + String(p).replace(/'/g, "'\\''") + "'";
+}
+
+/** A shell invocation (argv form) so we can chain mkdir/curl/cmake safely. */
+const sh = (script) => ['sh', '-c', script];
+
+function sizeOkLocal(actual, expect) {
+  return expect > 0 && actual >= expect * 0.95;
+}
+
+// --------------------------- install state (persisted) ---------------------------
+
+function blankInstallState() {
+  return {
+    status: 'idle',            // idle | running | done | failed
+    currentStep: '',
+    steps: [],
+    logs: [],
+    error: null,
+    startedAt: null,
+    finishedAt: null,
+    result: null,
+  };
+}
+
+async function loadInstallState() {
+  try {
+    return Object.assign(blankInstallState(), JSON.parse(await readFile(INSTALL_STATE_PATH, 'utf8')));
+  } catch (e) { return blankInstallState(); }
+}
+
+async function writeInstallState(s) {
+  try {
+    await mkdir(dirname(INSTALL_STATE_PATH), { recursive: true });
+    await writeFile(INSTALL_STATE_PATH, JSON.stringify(s, null, 2), 'utf8');
+  } catch (e) { /* ignore */ }
+}
+
+function logLine(s, text) {
+  const ts = new Date().toISOString().slice(11, 19);
+  s.logs.push('[' + ts + '] ' + text);
+  if (s.logs.length > 300) s.logs.shift();
+}
+
+// --------------------------- environment detection ---------------------------
+
+async function probeTool(ctx, argv, parse) {
+  const sp = ctx.subprocess || ctx.get('subprocess');
+  if (!sp || !sp.spawn) return { ok: false, detail: 'subprocess 服务不可用' };
+  try {
+    const h = sp.spawn({
+      argv,
+      cwd: homedir(),
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 4096 }, stderr: { maxBytes: 4096 } },
+      graceMs: 15000,
+    });
+    const d = await h.done;
+    const out = ((collectText(h, 'stdout') || '') + ' ' + (collectText(h, 'stderr') || '')).trim();
+    if (!d || d.exitCode !== 0) return { ok: false, detail: out.slice(0, 160) || ('exit ' + (d && d.exitCode)) };
+    return { ok: true, detail: parse ? parse(out) : (out.split('\n')[0] || '').slice(0, 80) };
+  } catch (e) { return { ok: false, detail: String((e && e.message) || e).slice(0, 160) }; }
+}
+
+function parseCmakeVersion(out) {
+  const m = String(out).match(/cmake version\s+([\d.]+)/i);
+  return m ? m[1] : String(out).split('\n')[0].slice(0, 40);
+}
+
+async function detectDeps(ctx) {
+  await loadConfig();
+  const modelDir = cfg.modelDir || DEFAULTS.modelDir;
+  const baseLmPath = pathJoin(modelDir, cfg.baseLmFile || DEFAULTS.baseLmFile);
+  const acousticPath = pathJoin(modelDir, cfg.acousticFile || DEFAULTS.acousticFile);
+  const cliPath = cfg.cliPath || DEFAULTS.cliPath;
+
+  const [git, cmake, curl] = await Promise.all([
+    probeTool(ctx, sh('git --version')),
+    probeTool(ctx, sh('cmake --version'), parseCmakeVersion),
+    probeTool(ctx, sh('curl --version')),
+  ]);
+
+  // cmake < 3.21 fails with "does not appear to contain CMakeLists.txt".
+  if (cmake.ok) {
+    const parts = String(cmake.detail).split('.').map(Number);
+    if (parts[0] < 3 || (parts[0] === 3 && parts[1] < 21)) {
+      cmake.ok = false;
+      cmake.detail = 'cmake ' + cmake.detail + ' 过旧，需 >=3.21（pip install --upgrade cmake）';
+    }
+  }
+
+  const cliSize = await fileSize(cliPath);
+  const baseSize = await fileSize(baseLmPath);
+  const acouSize = await fileSize(acousticPath);
+
+  const deps = {
+    git, cmake, curl,
+    cli: cliSize > 0
+      ? { ok: true, detail: cliPath, path: cliPath }
+      : { ok: false, detail: '未找到 ' + cliPath, path: cliPath },
+    baseLm: {
+      ok: sizeOkLocal(baseSize, MODEL_SIZES.baseLm),
+      detail: baseSize ? (Math.round(baseSize / 1048576) + ' MB · ' + baseLmPath) : ('缺失 ' + baseLmPath),
+      path: baseLmPath, size: baseSize,
+    },
+    acoustic: {
+      ok: sizeOkLocal(acouSize, MODEL_SIZES.acoustic),
+      detail: acouSize ? (Math.round(acouSize / 1048576) + ' MB · ' + acousticPath) : ('缺失 ' + acousticPath),
+      path: acousticPath, size: acouSize,
+    },
+  };
+
+  const missing = [];
+  if (!deps.git.ok) missing.push('git');
+  if (!deps.cmake.ok) missing.push('cmake');
+  if (!deps.curl.ok) missing.push('curl');
+  if (!deps.cli.ok) missing.push('cli');
+  if (!deps.baseLm.ok || !deps.acoustic.ok) missing.push('models');
+
+  const ready = deps.cli.ok && deps.baseLm.ok && deps.acoustic.ok;
+  return { ready, deps, missing, config: cfg };
+}
+
+// --------------------------- background installer ---------------------------
+
+async function runInstallSteps(ctx, state) {
+  await loadConfig();
+  const modelDir = cfg.modelDir || DEFAULTS.modelDir;
+  const baseLmPath = pathJoin(modelDir, cfg.baseLmFile || DEFAULTS.baseLmFile);
+  const acousticPath = pathJoin(modelDir, cfg.acousticFile || DEFAULTS.acousticFile);
+  const repoDir = join(homedir(), 'llama.cpp-omni');
+  const buildDir = join(repoDir, 'build');
+  const cliBin = join(buildDir, 'bin', 'voxcpm2-cli');
+
+  const baseSize = await fileSize(baseLmPath);
+  const acouSize = await fileSize(acousticPath);
+  const cmds = [];
+
+  for (const step of state.steps) {
+    if (step === 'models') {
+      const dl = ['mkdir -p ' + shellQuote(modelDir)];
+      // -C - = resume; only run for files that are missing/incomplete.
+      if (!sizeOkLocal(baseSize, MODEL_SIZES.baseLm)) {
+        dl.push('curl -fL --retry 3 -C - -sS -o ' + shellQuote(baseLmPath) + ' ' + shellQuote(URLS.baseLm));
+      }
+      if (!sizeOkLocal(acouSize, MODEL_SIZES.acoustic)) {
+        dl.push('curl -fL --retry 3 -C - -sS -o ' + shellQuote(acousticPath) + ' ' + shellQuote(URLS.acoustic));
+      }
+      if (dl.length > 1) cmds.push({ name: '下载 GGUF 模型', cmd: sh(dl.join(' && ')) });
+    } else if (step === 'cli') {
+      const script =
+        'test -d ' + shellQuote(repoDir) + ' || git clone --depth 1 ' + shellQuote(URLS.repo) + ' ' + shellQuote(repoDir) +
+        ' && cmake -S ' + shellQuote(repoDir) + ' -B ' + shellQuote(buildDir) + ' -DCMAKE_BUILD_TYPE=Release' +
+        ' && cmake --build ' + shellQuote(buildDir) + ' --target voxcpm2-cli -- -j';
+      cmds.push({ name: '编译 voxcpm2-cli', cmd: sh(script) });
+    }
+  }
+
+  const sp = ctx.subprocess || ctx.get('subprocess');
+  if (!sp || !sp.spawn) {
+    state.status = 'failed'; state.error = 'subprocess 服务不可用';
+    await writeInstallState(state); return;
+  }
+
+  for (const c of cmds) {
+    state.currentStep = c.name;
+    logLine(state, '开始：' + c.name);
+    await writeInstallState(state);
+    try {
+      const h = sp.spawn({
+        argv: c.cmd,
+        cwd: homedir(),
+        stdio: { stdin: 'ignore', stdout: { maxBytes: 2 * 1048576 }, stderr: { maxBytes: 2 * 1048576 } },
+        graceMs: 60 * 60 * 1000,
+      });
+      const d = await h.done;
+      const out = (collectText(h, 'stdout') || '').trim();
+      const err = (collectText(h, 'stderr') || '').trim();
+      if (out) logLine(state, out.slice(-1500));
+      if (err) logLine(state, 'stderr: ' + err.slice(-1500));
+      if (!d || d.exitCode !== 0) {
+        state.status = 'failed';
+        state.error = c.name + ' 失败（exit ' + (d && d.exitCode) + '）' + (d && d.signal ? (' signal ' + d.signal) : '');
+        logLine(state, '✗ ' + state.error);
+        state.finishedAt = Date.now();
+        await writeInstallState(state);
+        return;
+      }
+      logLine(state, '✓ 完成：' + c.name);
+    } catch (e) {
+      state.status = 'failed';
+      state.error = String((e && e.message) || e);
+      logLine(state, '✗ ' + state.error);
+      state.finishedAt = Date.now();
+      await writeInstallState(state);
+      return;
+    }
+  }
+
+  state.status = 'done';
+  state.currentStep = '';
+  const applied = {};
+  if ((await fileSize(cliBin)) > 0) applied.cliPath = cliBin;
+  await saveConfig(applied);
+  state.result = { cliPath: cfg.cliPath, modelDir };
+  logLine(state, '全部完成。请在面板点「重新检测」确认。');
+  state.finishedAt = Date.now();
+  await writeInstallState(state);
+}
+
+function startInstall(ctx, steps) {
+  const state = blankInstallState();
+  state.status = 'running';
+  state.steps = Array.isArray(steps) && steps.length
+    ? steps.filter((s) => s === 'models' || s === 'cli')
+    : ['models', 'cli'];
+  state.startedAt = Date.now();
+  logLine(state, '启动安装：' + state.steps.join(' + '));
+  writeInstallState(state);
+  runInstallSteps(ctx, state).catch((e) => {
+    state.status = 'failed';
+    state.error = String((e && e.message) || e);
+    writeInstallState(state);
+  });
+  return state;
+}
+
+async function installStatus() {
+  await loadConfig();
+  const s = await loadInstallState();
+  const modelDir = cfg.modelDir || DEFAULTS.modelDir;
+  const baseSize = await fileSize(pathJoin(modelDir, cfg.baseLmFile || DEFAULTS.baseLmFile));
+  const acouSize = await fileSize(pathJoin(modelDir, cfg.acousticFile || DEFAULTS.acousticFile));
+  const progress = {
+    baseLm: Math.min(100, Math.round(baseSize / MODEL_SIZES.baseLm * 100)),
+    acoustic: Math.min(100, Math.round(acouSize / MODEL_SIZES.acoustic * 100)),
+  };
+  return {
+    status: s.status, currentStep: s.currentStep, logs: s.logs.slice(-120),
+    error: s.error, progress, result: s.result,
+    startedAt: s.startedAt, finishedAt: s.finishedAt,
+  };
+}
+
 /** Probe whether the voxcpm2-cli binary is runnable. */
 async function checkInstall(ctx) {
   const cliPath = cfg.cliPath || DEFAULTS.cliPath;
@@ -131,7 +391,7 @@ async function checkInstall(ctx) {
   } catch (e) {
     return {
       installed: false,
-      reason: '无法启动 voxcpm2-cli：' + String(e && e.message || e) + '\n路径：' + cliPath,
+      reason: '无法启动 voxcpm2-cli：' + String((e && e.message) || e) + '\n路径：' + cliPath,
       config: cfg,
     };
   }
@@ -141,7 +401,7 @@ async function checkInstall(ctx) {
   const looksLikeVoxCpm = /voxcpm|baseLM|acoustic|synthesis|text|tts|usage/i.test(out + err);
 
   if (looksLikeVoxCpm) {
-    const versionLine = out.split('\n').find(l => /voxcpm|usage/i.test(l)) || out.split('\n')[0] || 'voxcpm2-cli';
+    const versionLine = out.split('\n').find((l) => /voxcpm|usage/i.test(l)) || out.split('\n')[0] || 'voxcpm2-cli';
     return { installed: true, version: versionLine.trim().slice(0, 120), cliPath, config: cfg };
   }
 
@@ -151,7 +411,7 @@ async function checkInstall(ctx) {
     '检查：\n' +
     '1) 二进制是否存在：' + cliPath + '\n' +
     '2) 模型文件：' + pathJoin(cfg.modelDir, cfg.baseLmFile) + ' / ' + pathJoin(cfg.modelDir, cfg.acousticFile) + '\n' +
-    '3) 在下方「设置」确认路径后点「保存设置」，再点「重新检测」。';
+    '3) 用「安装向导」一键安装，或在「设置」确认路径后点「重新检测」。';
   return { installed: false, cliPath, reason, config: cfg };
 }
 
@@ -242,7 +502,7 @@ async function generateAudio(ctx, body) {
 
 // --------------------------- route ---------------------------
 
-/** POST /api/voxcpm — actions: status | saveConfig | generate. */
+/** POST /api/voxcpm — actions: status | detect | installStart | installStatus | saveConfig | generate. */
 function createVoxcpmRoute(ctx) {
   return {
     path: ROUTE,
@@ -256,6 +516,15 @@ function createVoxcpmRoute(ctx) {
         if (action === 'status') {
           await loadConfig();
           return jsonResult(await checkInstall(ctx));
+        }
+        if (action === 'detect') {
+          return jsonResult(await detectDeps(ctx));
+        }
+        if (action === 'installStart') {
+          return jsonResult({ ok: true, job: startInstall(ctx, body.steps) });
+        }
+        if (action === 'installStatus') {
+          return jsonResult(await installStatus());
         }
         if (action === 'saveConfig') {
           const saved = await saveConfig(body.config || {});
