@@ -14,12 +14,15 @@ LLM/token consumption, and your reference audio never leaves the computer.
 - **音色设计 (Voice Design)** — synthesize text with an optional style instruction.
 - **声音克隆 (Voice Clone)** — supply a 5–30 s reference recording of your own voice;
   optionally paste its exact transcript for Hi-Fi cloning (`--prompt-wav` + `--prompt-text`).
+  Accepted formats: **WAV, M4A, MP3, FLAC, AAC, OGG**. Non-WAV files are automatically
+  transcoded to 16-bit mono 48 kHz WAV via macOS `afconvert` before inference (the
+  `voxcpm2-cli` loader only accepts RIFF/WAVE PCM).
 - Controls for CFG scale and inference timesteps.
 - Generated audio plays inline and can be downloaded as a 48 kHz mono WAV.
 - A `/voxcpm-status` slash command checks the local installation.
 - Status / config / generate are served by a Host route `POST /api/voxcpm`; synthesis
   runs locally via DSH's `subprocess` service. Uploaded reference audio is written to a
-  temporary file and deleted after generation.
+  temporary file (transcoded to WAV first if needed) and deleted after generation.
 
 ## How it works
 

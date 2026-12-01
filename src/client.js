@@ -277,6 +277,7 @@ window.__ModuleLoader__.load({
           };
           if (tab === 'clone') {
             body.refAudioBase64 = refFile.base64;
+            body.refAudioName = refFile.name;
             if (promptText.trim()) body.promptText = promptText.trim();
           }
 
@@ -391,8 +392,8 @@ window.__ModuleLoader__.load({
 
       const refCard = h('div', { key: 'refCard', style: cardStyle },
         h('label', { style: labelStyle }, '参考音频（你的声音）'),
-        h('input', { ref: fileInputRef, type: 'file', accept: 'audio/*,.wav,.flac,.mp3', onChange: onPickFile, style: { fontSize: '12px' } }),
-        h('div', { style: hintStyle }, 'WAV/FLAC/MP3，5–30 秒，干净人声效果最好。' + (refFile ? (' 已选：' + refFile.name) : '')),
+        h('input', { ref: fileInputRef, type: 'file', accept: 'audio/*,.wav,.flac,.mp3,.m4a,.mp4,.aac,.ogg', onChange: onPickFile, style: { fontSize: '12px' } }),
+        h('div', { style: hintStyle }, 'WAV / M4A / MP3 / FLAC / AAC / OGG，5–30 秒，干净人声效果最好（非 WAV 会自动转码）。' + (refFile ? (' 已选：' + refFile.name) : '')),
         h('label', { style: labelStyle }, '精确转写文本（Hi-Fi 模式，可选）'),
         h('input', {
           className: 'vox-in', type: 'text', value: promptText,

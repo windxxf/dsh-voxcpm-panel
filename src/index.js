@@ -15,7 +15,7 @@
  * (its n_gpu_layers defaults to -1), which crashes at ggml_metal_get_tensor_async.
  */
 
-import { readFile, writeFile, mkdir, unlink, stat } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, unlink, stat, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 
@@ -443,13 +443,67 @@ function buildCliArgs(body) {
   return { cliPath: cfg.cliPath || DEFAULTS.cliPath, args };
 }
 
-async function persistWav(base64) {
+/** Magic-byte sniff: voxcpm2-cli's load_wav_mono only accepts RIFF/WAVE 16-bit PCM. */
+function sniffAudioKind(buf) {
+  if (!buf || buf.length < 12) return 'unknown';
+  const ascii = (a, b) => buf.subarray(a, b).toString('latin1');
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') return 'wav';
+  if (ascii(4, 8) === 'ftyp') return 'm4a';          // ISO BMFF: m4a/mp4/m4b
+  if (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) return 'mp3'; // MPEG frame sync
+  if (ascii(0, 4) === 'fLaC') return 'flac';
+  if (ascii(0, 4) === 'OggS') return 'ogg';
+  if (ascii(0, 3) === 'ID3') return 'mp3';
+  return 'unknown';
+}
+
+/**
+ * Persist an uploaded reference audio to a WAV the CLI can read.
+ * Non-WAV inputs are transcoded with macOS `afconvert` to 16-bit mono @48k.
+ * The source temp file is always removed; returns the final WAV path.
+ */
+async function persistReferenceAudio(ctx, base64, hintName) {
   if (!base64 || typeof base64 !== 'string') return null;
   const buf = Buffer.from(base64, 'base64');
-  const tmp = join(homedir(), '.voxcpm', 'ref-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.wav');
-  await mkdir(dirname(tmp), { recursive: true });
-  await writeFile(tmp, buf);
-  return tmp;
+  await mkdir(join(homedir(), '.voxcpm'), { recursive: true });
+  const stamp = Date.now() + '-' + Math.random().toString(36).slice(2);
+
+  const kind = sniffAudioKind(buf);
+  if (kind === 'wav') {
+    const wavPath = join(homedir(), '.voxcpm', 'ref-' + stamp + '.wav');
+    await writeFile(wavPath, buf);
+    return wavPath;
+  }
+
+  // Transcode via afconvert (built into macOS). Keep the original extension so
+  // afconvert can sniff the container reliably.
+  let ext = kind;
+  if (ext === 'unknown' || ext.length > 5) {
+    const m = /\.([A-Za-z0-9]{1,5})$/.exec(String(hintName || ''));
+    ext = m ? m[1].toLowerCase() : 'm4a';
+  }
+  const srcPath = join(homedir(), '.voxcpm', 'ref-' + stamp + '.' + ext);
+  const wavPath = join(homedir(), '.voxcpm', 'ref-' + stamp + '.wav');
+  await writeFile(srcPath, buf);
+
+  const subprocess = ctx.subprocess || (ctx.get && ctx.get('subprocess'));
+  if (!subprocess || typeof subprocess.spawn !== 'function') {
+    await rm(srcPath, { force: true }).catch(() => {});
+    throw new Error('需要转码参考音频，但 subprocess 服务不可用');
+  }
+  const handle = subprocess.spawn({
+    argv: ['/usr/bin/afconvert', '-f', 'WAVE', '-d', 'LEI16@48000', '-c', '1', srcPath, wavPath],
+    cwd: homedir(),
+    stdio: { stdin: 'ignore', stdout: { maxBytes: 65536 }, stderr: { maxBytes: 65536 } },
+    graceMs: 60 * 1000,
+  });
+  const done = await handle.done;
+  await rm(srcPath, { force: true }).catch(() => {});
+  if (!done || done.exitCode !== 0) {
+    const msg = (collectText(handle, 'stderr') || collectText(handle, 'stdout') || '').slice(-600);
+    await rm(wavPath, { force: true }).catch(() => {});
+    throw new Error('参考音频转码失败（' + kind + '）：' + (msg || 'afconvert 不支持该格式'));
+  }
+  return wavPath;
 }
 
 /** Run one synthesis and return generated WAV bytes. */
@@ -463,8 +517,8 @@ async function generateAudio(ctx, body) {
   let refPath = null;
   let promptPath = null;
   try {
-    if (body.refAudioBase64) refPath = await persistWav(body.refAudioBase64);
-    if (body.promptWavBase64) promptPath = await persistWav(body.promptWavBase64);
+    if (body.refAudioBase64) refPath = await persistReferenceAudio(ctx, body.refAudioBase64, body.refAudioName);
+    if (body.promptWavBase64) promptPath = await persistReferenceAudio(ctx, body.promptWavBase64, body.promptWavName);
 
     const cliBody = Object.assign({}, body);
     if (refPath) cliBody.refAudioPath = refPath;

@@ -15,7 +15,7 @@
     "stylePlaceholder": "例如 (稍快，愉快的语气)",
     "refLabel": "参考音频（你的声音）",
     "refPick": "选择音频文件",
-    "refHint": "WAV/FLAC/MP3，5–30 秒，干净人声效果最好",
+    "refHint": "WAV / M4A / MP3 / FLAC / AAC / OGG，5–30 秒，干净人声效果最好（非 WAV 会自动转码）",
     "promptTextLabel": "精确转写文本（Hi-Fi 模式，可选）",
     "promptTextPlaceholder": "参考音频里说的原话；填写后获得最高保真度",
     "cfgLabel": "CFG 引导系数",

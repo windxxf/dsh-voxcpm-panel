@@ -15,7 +15,7 @@
     "stylePlaceholder": "e.g. (slightly faster, cheerful tone)",
     "refLabel": "Reference audio (your voice)",
     "refPick": "Choose audio file",
-    "refHint": "WAV/FLAC/MP3, 5-30s, clean voice works best",
+    "refHint": "WAV / M4A / MP3 / FLAC / AAC / OGG, 5-30s, clean voice works best (non-WAV auto-transcoded)",
     "promptTextLabel": "Exact transcript (Hi-Fi mode, optional)",
     "promptTextPlaceholder": "Exact words spoken in the reference audio; enables highest fidelity",
     "cfgLabel": "CFG scale",
