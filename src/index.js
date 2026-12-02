@@ -24,6 +24,7 @@ export const inject = ['commands', 'subprocess'];
 const ROUTE = '/api/voxcpm';
 const CONFIG_PATH = join(homedir(), '.voxcpm', 'config.json');
 const INSTALL_STATE_PATH = join(homedir(), '.voxcpm', 'install-state.json');
+const GENERATE_STATE_PATH = join(homedir(), '.voxcpm', 'generate-state.json');
 
 const DEFAULTS = {
   cliPath: join(homedir(), 'llama.cpp-omni', 'build', 'bin', 'voxcpm2-cli'),
@@ -166,6 +167,28 @@ function logLine(s, text) {
   const ts = new Date().toISOString().slice(11, 19);
   s.logs.push('[' + ts + '] ' + text);
   if (s.logs.length > 300) s.logs.shift();
+}
+
+// --------------------------- generation job (async, polled) ---------------------------
+// Long text can take minutes of CPU inference. A single synchronous fetch would
+// exceed the browser/host connection lifetime ("Failed to fetch"), so the work
+// runs in the background and the client polls status then fetches the result.
+
+function blankGenState() {
+  return { status: 'idle', id: '', error: null, outPath: null, startedAt: null, finishedAt: null };
+}
+
+async function loadGenState() {
+  try {
+    return Object.assign(blankGenState(), JSON.parse(await readFile(GENERATE_STATE_PATH, 'utf8')));
+  } catch (e) { return blankGenState(); }
+}
+
+async function writeGenState(s) {
+  try {
+    await mkdir(dirname(GENERATE_STATE_PATH), { recursive: true });
+    await writeFile(GENERATE_STATE_PATH, JSON.stringify(s, null, 2), 'utf8');
+  } catch (e) { /* ignore */ }
 }
 
 // --------------------------- environment detection ---------------------------
@@ -554,9 +577,79 @@ async function generateAudio(ctx, body) {
   }
 }
 
+/**
+ * Run one synthesis in the background, writing a stable result file and
+ * updating generate-state.json so the browser can poll cheaply.
+ */
+async function runGenerateJob(ctx, body, state) {
+  await loadConfig();
+  const subprocess = ctx.subprocess || ctx.get('subprocess');
+  if (!subprocess || typeof subprocess.spawn !== 'function') throw new Error('subprocess 服务不可用');
+
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text) throw new Error('文本不能为空');
+
+  let refPath = null;
+  let promptPath = null;
+  try {
+    if (body.refAudioBase64) refPath = await persistReferenceAudio(ctx, body.refAudioBase64, body.refAudioName);
+    if (body.promptWavBase64) promptPath = await persistReferenceAudio(ctx, body.promptWavBase64, body.promptWavName);
+
+    const cliBody = Object.assign({}, body);
+    if (refPath) cliBody.refAudioPath = refPath;
+    if (promptPath) cliBody.promptWavPath = promptPath;
+    const { cliPath, args } = buildCliArgs(cliBody);
+
+    const outPath = join(homedir(), '.voxcpm', 'result-' + state.id + '.wav');
+    const handle = subprocess.spawn({
+      argv: [cliPath].concat(args, ['-o', outPath]),
+      cwd: homedir(),
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 * 1024 }, stderr: { maxBytes: 1024 * 1024 } },
+      graceMs: 30 * 60 * 1000,
+    });
+    const done = await handle.done;
+    const out = collectText(handle, 'stdout');
+    const err = collectText(handle, 'stderr');
+    if (!done || done.exitCode !== 0) {
+      throw new Error('voxcpm2-cli 生成失败：' + (err || out || '(无输出)').slice(-1200));
+    }
+    if ((await fileSize(outPath)) <= 0) throw new Error('生成完成但未找到输出文件');
+
+    state.status = 'done';
+    state.outPath = outPath;
+    state.finishedAt = Date.now();
+    await writeGenState(state);
+  } catch (e) {
+    state.status = 'failed';
+    state.error = String((e && e.message) || e);
+    state.finishedAt = Date.now();
+    await writeGenState(state);
+  } finally {
+    for (const p of [refPath, promptPath].filter(Boolean)) {
+      try { await unlink(p); } catch (e) {}
+    }
+  }
+}
+
+/** Kick off a background generation job; returns immediately with a job id. */
+function startGenerate(ctx, body) {
+  const state = blankGenState();
+  state.id = String(Date.now()) + '-' + Math.random().toString(36).slice(2, 8);
+  state.status = 'running';
+  state.startedAt = Date.now();
+  writeGenState(state);
+  Promise.resolve().then(() => runGenerateJob(ctx, body, state)).catch((e) => {
+    state.status = 'failed';
+    state.error = String((e && e.message) || e);
+    state.finishedAt = Date.now();
+    writeGenState(state);
+  });
+  return state.id;
+}
+
 // --------------------------- route ---------------------------
 
-/** POST /api/voxcpm — actions: status | detect | installStart | installStatus | saveConfig | generate. */
+/** POST /api/voxcpm — actions: status | detect | installStart | installStatus | saveConfig | generate | generateStart | generateStatus | generateResult. */
 function createVoxcpmRoute(ctx) {
   return {
     path: ROUTE,
@@ -585,8 +678,29 @@ function createVoxcpmRoute(ctx) {
           return jsonResult({ ok: true, config: saved });
         }
         if (action === 'generate') {
+          // Legacy synchronous path (kept for short text / API compatibility).
           await loadConfig();
           const wav = await generateAudio(ctx, body);
+          return new Response(new Uint8Array(wav), {
+            status: 200,
+            headers: { 'content-type': 'audio/wav', 'content-length': String(wav.length) },
+          });
+        }
+        if (action === 'generateStart') {
+          const id = startGenerate(ctx, body);
+          return jsonResult({ ok: true, id });
+        }
+        if (action === 'generateStatus') {
+          return jsonResult(await loadGenState());
+        }
+        if (action === 'generateResult') {
+          const s = await loadGenState();
+          if (s.status !== 'done' || !s.outPath) return jsonResult({ error: '结果不可用' }, 404);
+          let wav;
+          try { wav = await readFile(s.outPath); } catch (e) { return jsonResult({ error: '结果文件丢失' }, 404); }
+          // One-shot: consume and clean up so the next request starts fresh.
+          try { await unlink(s.outPath); } catch (e) {}
+          await writeGenState(blankGenState());
           return new Response(new Uint8Array(wav), {
             status: 200,
             headers: { 'content-type': 'audio/wav', 'content-length': String(wav.length) },

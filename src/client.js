@@ -261,6 +261,8 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
       const generate = useCallback(async function () {
         const content = text.trim();
         if (!content) { setMessage('请先输入要合成的文本。'); return; }
@@ -275,7 +277,6 @@ window.__ModuleLoader__.load({
             finalText = '(' + style.trim() + ')' + content;
           }
           const body = {
-            action: 'generate',
             text: finalText,
             cfgValue: cfgValue,
             timesteps: timesteps,
@@ -286,17 +287,47 @@ window.__ModuleLoader__.load({
             if (promptText.trim()) body.promptText = promptText.trim();
           }
 
-          const response = await post(body);
-          const ctype = response.headers.get('content-type') || '';
-          if (!response.ok || ctype.indexOf('audio/') < 0) {
-            let detail = 'HTTP ' + response.status;
+          // Start a background job — the fetch returns immediately, so long
+          // CPU inference no longer exceeds the browser/host connection lifetime.
+          const startResp = await post(Object.assign({ action: 'generateStart' }, body));
+          const startData = await startResp.json();
+          if (!startResp.ok || !startData || !startData.ok) {
+            throw new Error((startData && startData.error) || 'HTTP ' + startResp.status);
+          }
+
+          // Poll progress. Each poll is a short request.
+          const started = Date.now();
+          let job = null;
+          for (;;) {
+            if (cancelRef.current) return;
+            await sleep(1500);
+            const stResp = await post({ action: 'generateStatus' });
+            job = await stResp.json();
+            if (cancelRef.current) return;
+            if (job.status === 'done') {
+              const secs = Math.round((Date.now() - started) / 1000);
+              setMessage('生成完成，正在取回音频…（用时 ' + secs + ' 秒）');
+              break;
+            }
+            if (job.status === 'failed') {
+              throw new Error(job.error || '生成失败');
+            }
+            const secs = Math.round((Date.now() - started) / 1000);
+            setMessage('生成中… 已用时 ' + secs + ' 秒（文本越长越慢，请耐心等待）');
+          }
+
+          // Fetch the finished WAV as a short request.
+          const resultResp = await post({ action: 'generateResult' });
+          const ctype = resultResp.headers.get('content-type') || '';
+          if (!resultResp.ok || ctype.indexOf('audio/') < 0) {
+            let detail = 'HTTP ' + resultResp.status;
             try {
-              const data = await response.json();
+              const data = await resultResp.json();
               if (data && data.error) detail = data.error;
             } catch (e) {}
             throw new Error(detail);
           }
-          const blob = await response.blob();
+          const blob = await resultResp.blob();
           if (audioUrlRef.current) { try { URL.revokeObjectURL(audioUrlRef.current); } catch (e) {} }
           const url = URL.createObjectURL(blob);
           audioUrlRef.current = url;
