@@ -431,12 +431,12 @@ window.__ModuleLoader__.load({
           placeholder: '输入要合成的文本。可在开头用括号写风格指令，例如 (年轻女性，温柔甜美)你好！',
           style: { width: '100%', resize: 'vertical', lineHeight: 1.5 },
         }),
-        tab === 'design' ? h('div', { style: { display: 'flex', gap: '12px', alignItems: 'baseline' } },
+        tab === 'design' ? h('div', { style: { display: 'flex', gap: '12px', alignItems: 'baseline', flexWrap: 'nowrap' } },
           h('label', { style: labelStyle }, '声音风格预设'),
           h('select', {
             className: 'vox-in', value: VOICE_PRESETS.some(function (p) { return p.value === style; }) ? style : '',
             onChange: function (e) { setStyle(e.target.value); },
-            style: { minWidth: '200px', width: 'auto' },
+            style: { minWidth: '150px', width: 'auto', flexShrink: 0 },
           }, VOICE_PRESETS.map(function (p) {
             return h('option', { key: p.label, value: p.value }, p.label);
           })),
@@ -444,7 +444,7 @@ window.__ModuleLoader__.load({
           h('input', {
             className: 'vox-in', type: 'text', value: style,
             onChange: function (e) { setStyle(e.target.value); },
-            placeholder: '(稍快，愉快的语气)', style: { width: '100%' },
+            placeholder: '(稍快，愉快的语气)', style: { flex: 1, minWidth: 0 },
           })
         ) : null
       );
