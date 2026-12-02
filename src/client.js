@@ -8,6 +8,21 @@ window.__ModuleLoader__.load({
     const ROUTE = '/api/voxcpm';
     const PANEL_ID = 'voxcpm-panel';
 
+    // Built-in voice-style presets for the Voice Design tab. Each value is a
+    // natural-language instruction that VoxCPM2 reads from the (style) prefix.
+    const VOICE_PRESETS = [
+      { label: '自定义 / 无', value: '' },
+      { label: '伤心御姐', value: '成熟女性，低沉磁性，忧伤失落，语速偏慢' },
+      { label: '磁性男声', value: '成熟男性，低沉浑厚，磁性沉稳，语速适中' },
+      { label: '柔美女友', value: '年轻女性，温柔甜美，轻柔亲密，语速偏慢' },
+      { label: '少女', value: '少女，清脆活泼，音调偏高，天真有朝气' },
+      { label: '少男', value: '少年，清朗阳光，声线干净，略带稚气' },
+      { label: '知性姐姐', value: '成熟女性，知性优雅，温和从容，吐字清晰' },
+      { label: '播音主持', value: '专业播音员，字正腔圆，发音清晰，沉稳大气' },
+      { label: '开心活泼', value: '年轻女性，欢快活泼，语调上扬，带着笑意' },
+      { label: '温柔叙述', value: '成人，温和舒缓，语气平和，讲故事的感觉' },
+    ];
+
     // ---- small theme-aware helpers (inherit host colors, no hardcoded palette) ----
     const cardStyle = {
       display: 'flex',
@@ -417,7 +432,15 @@ window.__ModuleLoader__.load({
           style: { width: '100%', resize: 'vertical', lineHeight: 1.5 },
         }),
         tab === 'design' ? h('div', {},
-          h('label', { style: labelStyle }, '风格指令（可选）'),
+          h('label', { style: labelStyle }, '声音风格预设'),
+          h('select', {
+            className: 'vox-in', value: VOICE_PRESETS.some(function (p) { return p.value === style; }) ? style : '',
+            onChange: function (e) { setStyle(e.target.value); },
+            style: { width: '100%' },
+          }, VOICE_PRESETS.map(function (p) {
+            return h('option', { key: p.label, value: p.value }, p.label);
+          })),
+          h('label', { style: Object.assign({}, labelStyle, { marginTop: '8px' }) }, '风格指令（可选，可手动微调）'),
           h('input', {
             className: 'vox-in', type: 'text', value: style,
             onChange: function (e) { setStyle(e.target.value); },
