@@ -480,8 +480,49 @@ const CLONE_SEG_MAX = 14;          // max chars per segment (conservative)
 const CLONE_GAP_MS = 220;          // silence between segments (ms)
 const WAV_SR = 48000;              // voxcpm2-cli output sample rate
 
+// ---------------------------------------------------------------------------
+// Rare-character homophone normalization.
+//
+// VoxCPM2's tokenizer sometimes emits an out-of-distribution token for a rare
+// CJK char; the stop predictor then never fires and the clone path decodes the
+// full 200 steps (~32 s of gibberish that "sounds like Japanese"). Confirmed
+// objectively: 「烜赫大梁城」(xuǎn) → 32.00 s / peak 0.996 (broken), while
+// 「选赫大梁城」(exact same xuǎn, 3rd tone) → 1.44 s / peak 0.622 (clean).
+//
+// For TTS, pronunciation is all that matters, so replacing a rare char with a
+// common homophone of the SAME pinyin/tone is a correct, lossless fix. Only
+// clone text is normalized (the plain-TTS path has text-length auto step
+// sizing and is not affected). Extend this table as new offenders are found.
+// ---------------------------------------------------------------------------
+const RARE_CHAR_HOMOPHONES = {
+  '烜': '选',  // xuǎn (3rd) — 侠客行「烜赫大梁城」
+};
+
+function normalizeRareChars(text) {
+  let out = String(text || '');
+  for (const [rare, common] of Object.entries(RARE_CHAR_HOMOPHONES)) {
+    if (out.includes(rare)) out = out.split(rare).join(common);
+  }
+  return out;
+}
+
 function charCount(s) {
   return [...String(s || '')].length; // Unicode code points (1 per CJK char)
+}
+
+/** Seconds of PCM in a WAV produced by voxcpm2-cli (44-byte header). */
+function wavDurationSec(sizeBytes) {
+  return sizeBytes > 44 ? (sizeBytes - 44) / (WAV_SR * 2) : 0;
+}
+
+/**
+ * A clone segment whose audio is wildly longer than its text could plausibly
+ * take is almost certainly a stop-predictor failure (a rare-char token that
+ * ran to the 200-step cap). This is the safety net for offenders not yet in
+ * RARE_CHAR_HOMOPHONES; segments with a mapped char are fixed proactively.
+ */
+function isRunawayClone(durationSec, textLen) {
+  return durationSec > Math.max(8, textLen * 1.5);
 }
 
 function splitTextForClone(text, maxLen = CLONE_SEG_MAX) {
@@ -574,16 +615,24 @@ async function synthesizeWithSegments(ctx, body, outPath) {
   const subprocess = ctx.subprocess || ctx.get('subprocess');
   if (!subprocess || typeof subprocess.spawn !== 'function') throw new Error('subprocess 服务不可用');
 
-  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  let text = typeof body.text === 'string' ? body.text.trim() : '';
   if (!text) throw new Error('文本不能为空');
 
   const isClone = !!(body.refAudioPath || body.promptWavPath);
+  // Clone mode: swap rare chars for common same-pinyin homophones so the stop
+  // predictor does not stall on an out-of-distribution token (e.g. 烜 → 选).
+  if (isClone) text = normalizeRareChars(text);
+
   const segments = isClone && charCount(text) > CLONE_SPLIT_THRESHOLD
     ? splitTextForClone(text)
     : [text];
 
   if (segments.length <= 1) {
-    await runOneSynthesis(ctx, body, outPath);
+    const segBody = Object.assign({}, body, { text });
+    await runOneSynthesis(ctx, segBody, outPath);
+    if (isClone && isRunawayClone(wavDurationSec(await fileSize(outPath)), charCount(text))) {
+      await runOneSynthesis(ctx, segBody, outPath);
+    }
     return;
   }
 
@@ -592,10 +641,19 @@ async function synthesizeWithSegments(ctx, body, outPath) {
   await mkdir(tmpDir, { recursive: true });
   const pcmList = [];
   for (let i = 0; i < segments.length; i++) {
-    const segBody = Object.assign({}, body, { text: segments[i] });
+    const segText = segments[i];
+    const segBody = Object.assign({}, body, { text: segText });
     const segPath = join(tmpDir, 'seg-' + Date.now() + '-' + i + '-' + Math.random().toString(36).slice(2, 6) + '.wav');
     try {
       await runOneSynthesis(ctx, segBody, segPath);
+      // Safety net: a segment that ran away to the 200-step cap (gibberish)
+      // gets one retry. Known offenders are already normalized above; this
+      // also covers transient stalls and any not-yet-mapped rare char.
+      let size = await fileSize(segPath);
+      if (isClone && isRunawayClone(wavDurationSec(size), charCount(segText))) {
+        await runOneSynthesis(ctx, segBody, segPath);
+        size = await fileSize(segPath);
+      }
       const wav = await readFile(segPath);
       pcmList.push(wavPcm(wav));
     } finally {
