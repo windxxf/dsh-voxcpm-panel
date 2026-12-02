@@ -1,6 +1,6 @@
 {
   "name": "dsh-voxcpm-panel",
-  "version": "1.0.10",
+  "version": "1.0.11",
   "type": "module",
   "description": "VoxCPM 语音克隆侧边栏面板 — 在本机调用 VoxCPM2 做语音设计/声音克隆，支持参考音频与音色控制，生成音频在面板内播放与下载",
   "description.en": "Sidebar panel for VoxCPM2 speech synthesis and voice cloning: design a voice, clone from your own reference audio, control style, and play/download generated speech — all running locally.",
