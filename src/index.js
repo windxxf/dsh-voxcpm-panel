@@ -466,6 +466,147 @@ function buildCliArgs(body) {
   return { cliPath: cfg.cliPath || DEFAULTS.cliPath, args };
 }
 
+// ---------------------------------------------------------------------------
+// Long-text cloning: VoxCPM2's clone path prefills the entire reference audio
+// + all text tokens in one shot and decodes a FIXED 200 steps (no text-length
+// auto-sizing). Past ~15 CJK chars the attention drifts and the tail turns to
+// gibberish ("sounds like Japanese"). Fix: split into short segments and
+// synthesise each with the same reference, then stitch the WAVs with a short
+// silence gap. Each segment gets a fresh, short prefill so quality stays in
+// the model's stable region.
+// ---------------------------------------------------------------------------
+const CLONE_SPLIT_THRESHOLD = 16;  // chars above which clone mode auto-splits
+const CLONE_SEG_MAX = 14;          // max chars per segment (conservative)
+const CLONE_GAP_MS = 220;          // silence between segments (ms)
+const WAV_SR = 48000;              // voxcpm2-cli output sample rate
+
+function charCount(s) {
+  return [...String(s || '')].length; // Unicode code points (1 per CJK char)
+}
+
+function splitTextForClone(text, maxLen = CLONE_SEG_MAX) {
+  const src = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!src) return [];
+  const MIN = 4; // don't break after a delimiter that leaves a tiny fragment
+  const punct = /[。！？；!?;，,、：:\n]/;
+  const out = [];
+  let buf = '';
+  for (const ch of src) {
+    buf += ch;
+    const n = charCount(buf);
+    if (punct.test(ch) && n >= MIN) { out.push(buf.trim()); buf = ''; }
+    else if (n >= maxLen) { out.push(buf.trim()); buf = ''; }
+  }
+  if (buf.trim()) out.push(buf.trim());
+  // Merge any accidental fragment (< MIN) left at the end into the previous segment.
+  if (out.length >= 2 && charCount(out[out.length - 1]) < MIN) {
+    const tail = out.pop();
+    out[out.length - 1] += tail;
+  }
+  return out.filter((s) => s && charCount(s) > 0);
+}
+
+function wavHeader(dataBytes, sampleRate = WAV_SR, channels = 1, bits = 16) {
+  const h = Buffer.alloc(44);
+  h.write('RIFF', 0, 'ascii');
+  h.writeUInt32LE(36 + dataBytes, 4);
+  h.write('WAVE', 8, 'ascii');
+  h.write('fmt ', 12, 'ascii');
+  h.writeUInt32LE(16, 16);
+  h.writeUInt16LE(1, 20);                       // PCM
+  h.writeUInt16LE(channels, 22);
+  h.writeUInt32LE(sampleRate, 24);
+  h.writeUInt32LE(sampleRate * channels * (bits / 8), 28);
+  h.writeUInt16LE(channels * (bits / 8), 32);
+  h.writeUInt16LE(bits, 34);
+  h.write('data', 36, 'ascii');
+  h.writeUInt32LE(dataBytes, 40);
+  return h;
+}
+
+/** CLI writes a fixed 44-byte header followed by raw 16-bit mono PCM. */
+function wavPcm(wavBuf) {
+  if (wavBuf && wavBuf.length > 44 && wavBuf.toString('ascii', 0, 4) === 'RIFF') {
+    return wavBuf.subarray(44);
+  }
+  return wavBuf || Buffer.alloc(0);
+}
+
+function concatWavs(pcmList, gapMs = CLONE_GAP_MS) {
+  const gapBytes = Math.round(WAV_SR * 2 * (gapMs / 1000)); // 16-bit mono
+  const parts = [];
+  let total = 0;
+  for (let i = 0; i < pcmList.length; i++) {
+    if (i > 0 && gapBytes > 0) { parts.push(Buffer.alloc(gapBytes)); total += gapBytes; }
+    parts.push(pcmList[i]);
+    total += pcmList[i].length;
+  }
+  return Buffer.concat([wavHeader(total)].concat(parts));
+}
+
+/** Spawn one CLI synthesis into outPath with the given (possibly per-segment) body. */
+async function runOneSynthesis(ctx, cliBody, outPath) {
+  const subprocess = ctx.subprocess || ctx.get('subprocess');
+  if (!subprocess || typeof subprocess.spawn !== 'function') throw new Error('subprocess 服务不可用');
+  const { cliPath, args } = buildCliArgs(cliBody);
+  const handle = subprocess.spawn({
+    argv: [cliPath].concat(args, ['-o', outPath]),
+    cwd: homedir(),
+    stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 * 1024 }, stderr: { maxBytes: 1024 * 1024 } },
+    graceMs: 30 * 60 * 1000,
+  });
+  const done = await handle.done;
+  const out = collectText(handle, 'stdout');
+  const err = collectText(handle, 'stderr');
+  if (!done || done.exitCode !== 0) {
+    throw new Error('voxcpm2-cli 生成失败：' + (err || out || '(无输出)').slice(-1200));
+  }
+  if ((await fileSize(outPath)) <= 0) throw new Error('生成完成但未找到输出文件');
+}
+
+/**
+ * Synthesise `body` into `outPath`. In clone mode with long text, split into
+ * short segments and stitch them so each segment stays inside the model's
+ * stable prefill window (see CLONE_SPLIT_THRESHOLD). Other modes and short
+ * clone text use a single CLI call.
+ */
+async function synthesizeWithSegments(ctx, body, outPath) {
+  const subprocess = ctx.subprocess || ctx.get('subprocess');
+  if (!subprocess || typeof subprocess.spawn !== 'function') throw new Error('subprocess 服务不可用');
+
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!text) throw new Error('文本不能为空');
+
+  const isClone = !!(body.refAudioPath || body.promptWavPath);
+  const segments = isClone && charCount(text) > CLONE_SPLIT_THRESHOLD
+    ? splitTextForClone(text)
+    : [text];
+
+  if (segments.length <= 1) {
+    await runOneSynthesis(ctx, body, outPath);
+    return;
+  }
+
+  // Multiple segments: synth each into a temp WAV, concatenate PCM.
+  const tmpDir = join(homedir(), '.voxcpm');
+  await mkdir(tmpDir, { recursive: true });
+  const pcmList = [];
+  for (let i = 0; i < segments.length; i++) {
+    const segBody = Object.assign({}, body, { text: segments[i] });
+    const segPath = join(tmpDir, 'seg-' + Date.now() + '-' + i + '-' + Math.random().toString(36).slice(2, 6) + '.wav');
+    try {
+      await runOneSynthesis(ctx, segBody, segPath);
+      const wav = await readFile(segPath);
+      pcmList.push(wavPcm(wav));
+    } finally {
+      await rm(segPath, { force: true }).catch(() => {});
+    }
+  }
+  const merged = concatWavs(pcmList);
+  await mkdir(dirname(outPath), { recursive: true });
+  await writeFile(outPath, merged);
+}
+
 /** Magic-byte sniff: voxcpm2-cli's load_wav_mono only accepts RIFF/WAVE 16-bit PCM. */
 function sniffAudioKind(buf) {
   if (!buf || buf.length < 12) return 'unknown';
@@ -547,25 +688,8 @@ async function generateAudio(ctx, body) {
     if (refPath) cliBody.refAudioPath = refPath;
     if (promptPath) cliBody.promptWavPath = promptPath;
 
-    const { cliPath, args } = buildCliArgs(cliBody);
     const outPath = join(homedir(), '.voxcpm', 'out-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.wav');
-
-    const handle = subprocess.spawn({
-      argv: [cliPath].concat(args, ['-o', outPath]),
-      cwd: homedir(),
-      stdio: {
-        stdin: 'ignore',
-        stdout: { maxBytes: 1024 * 1024 },
-        stderr: { maxBytes: 1024 * 1024 },
-      },
-      graceMs: 10 * 60 * 1000,
-    });
-    const done = await handle.done;
-    const out = collectText(handle, 'stdout');
-    const err = collectText(handle, 'stderr');
-    if (!done || done.exitCode !== 0) {
-      throw new Error('voxcpm2-cli 生成失败：' + (err || out || '(无输出)').slice(-1200));
-    }
+    await synthesizeWithSegments(ctx, cliBody, outPath);
 
     const wav = await readFile(outPath);
     try { await unlink(outPath); } catch (e) {}
@@ -598,21 +722,9 @@ async function runGenerateJob(ctx, body, state) {
     const cliBody = Object.assign({}, body);
     if (refPath) cliBody.refAudioPath = refPath;
     if (promptPath) cliBody.promptWavPath = promptPath;
-    const { cliPath, args } = buildCliArgs(cliBody);
 
     const outPath = join(homedir(), '.voxcpm', 'result-' + state.id + '.wav');
-    const handle = subprocess.spawn({
-      argv: [cliPath].concat(args, ['-o', outPath]),
-      cwd: homedir(),
-      stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 * 1024 }, stderr: { maxBytes: 1024 * 1024 } },
-      graceMs: 30 * 60 * 1000,
-    });
-    const done = await handle.done;
-    const out = collectText(handle, 'stdout');
-    const err = collectText(handle, 'stderr');
-    if (!done || done.exitCode !== 0) {
-      throw new Error('voxcpm2-cli 生成失败：' + (err || out || '(无输出)').slice(-1200));
-    }
+    await synthesizeWithSegments(ctx, cliBody, outPath);
     if ((await fileSize(outPath)) <= 0) throw new Error('生成完成但未找到输出文件');
 
     state.status = 'done';
