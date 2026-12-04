@@ -347,11 +347,18 @@ async function runInstallSteps(ctx, state) {
 
   state.status = 'done';
   state.currentStep = '';
-  const applied = {};
+  // Persist the complete, verified configuration so the Settings tab is
+  // auto-configured — no manual path entry or re-detect needed afterward.
+  const applied = {
+    modelDir,
+    baseLmFile: cfg.baseLmFile || DEFAULTS.baseLmFile,
+    acousticFile: cfg.acousticFile || DEFAULTS.acousticFile,
+    device: cfg.device || DEFAULTS.device,
+  };
   if ((await fileSize(cliBin)) > 0) applied.cliPath = cliBin;
   await saveConfig(applied);
-  state.result = { cliPath: cfg.cliPath, modelDir };
-  logLine(state, '全部完成。请在面板点「重新检测」确认。');
+  state.result = { cliPath: cfg.cliPath, modelDir, config: Object.assign({}, cfg) };
+  logLine(state, '全部完成。配置已自动保存，设置页已自动填好。');
   state.finishedAt = Date.now();
   await writeInstallState(state);
 }

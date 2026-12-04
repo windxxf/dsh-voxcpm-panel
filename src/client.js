@@ -259,7 +259,13 @@ window.__ModuleLoader__.load({
             if (data && (data.status === 'done' || data.status === 'failed')) {
               setInstalling(false);
               if (data.status === 'done') {
-                setInstallMsg('✓ 安装完成。点上方「重新检测」确认状态。');
+                // The Host has already persisted the full verified config.
+                // Apply it here immediately so the Settings tab is filled in
+                // and the status bar flips to "已就绪" without any manual step.
+                if (data.result && data.result.config) {
+                  applyConfig(data.result.config);
+                }
+                setInstallMsg('✓ 安装完成，配置已自动保存并填好，可直接生成语音。');
                 refreshStatus();
                 setSetupData(null); // force next wizard open to re-detect
               } else {
@@ -271,7 +277,7 @@ window.__ModuleLoader__.load({
         tick();
         const id = setInterval(tick, 1500);
         return function () { alive = false; clearInterval(id); };
-      }, [installing, refreshStatus]);
+      }, [installing, refreshStatus, applyConfig]);
 
       const onPickFile = useCallback(async function (e) {
         const file = e && e.target && e.target.files && e.target.files[0];
