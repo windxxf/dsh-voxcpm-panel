@@ -58,6 +58,14 @@ cmake --build build --target voxcpm2-cli -- -j
 
 > Note: use CMake 3.21+ (older system cmake can fail with a "does not appear to contain
 > CMakeLists.txt" error). The build target is **`voxcpm2-cli`**, not `voxcpm2`.
+>
+> **One-click install / CMake:** the Setup Wizard now auto-installs a local CMake
+> (>= 3.21) via `pip install --target ~/.voxcpm/tools cmake` when no suitable system
+> CMake is found, so Windows users do **not** need winget/brew/choco. The wizard's
+> "缺少 git / cmake / curl" prompt is platform-aware: on Windows it points to the
+> one-click pip fallback instead of the macOS-only `xcode-select`/`brew` commands.
+> You can also install it yourself with `pip install cmake` (or `python -m pip
+> install cmake`). CMake is only required to build the CLI, not to run it.
 
 ### 2. Download the GGUF weights
 

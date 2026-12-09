@@ -16,8 +16,9 @@
  */
 
 import { readFile, writeFile, mkdir, unlink, stat, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, platform } from 'node:os';
 
 export const inject = ['commands', 'subprocess'];
 
@@ -128,11 +129,149 @@ function shellQuote(p) {
   return "'" + String(p).replace(/'/g, "'\\''") + "'";
 }
 
+/**
+ * Locate a POSIX shell. On Windows `sh` is often not on PATH even when Git for
+ * Windows is installed; probe the usual Git locations and fall back to 'sh'.
+ */
+function findShell() {
+  if (HOST_PLATFORM !== 'win32') return 'sh';
+  // Collect Git install roots from ProgramFiles, PATHEXT-style env hints, and
+  // the common D:\Git layout, probing usr/bin/sh.exe and bin/sh.exe.
+  const roots = [];
+  for (const env of ['ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA', 'GIT_INSTALL_ROOT']) {
+    if (!process.env[env]) continue;
+    roots.push(join(process.env[env], env === 'LOCALAPPDATA' ? 'Programs' : '', 'Git'));
+  }
+  roots.push('C:\\Program Files\\Git', 'C:\\Program Files (x86)\\Git', 'D:\\Git');
+  // Also honor a Git root embedded in PATH entries (e.g. D:\Git\cmd).
+  for (const seg of String(process.env.PATH || '').split(';')) {
+    const m = seg.match(/^([A-Za-z]:[^\\]*[\\/]Git)[\\/]/i);
+    if (m && roots.indexOf(m[1]) < 0) roots.push(m[1]);
+  }
+  for (const root of roots) {
+    for (const rel of ['usr', 'bin', 'usr/bin']) {
+      const p = join(root, ...rel.split('/'), 'sh.exe');
+      try { if (existsSync(p)) return p; } catch (e) {}
+    }
+  }
+  return 'sh';
+}
+
 /** A shell invocation (argv form) so we can chain mkdir/curl/cmake safely. */
-const sh = (script) => ['sh', '-c', script];
+const sh = (script) => [findShell(), '-c', script];
+
+/** Host OS (used for platform-aware detection hints and install commands). */
+const HOST_PLATFORM = platform();
+
+/** Directory where setup tools (e.g. pip-installed CMake) are made available to this plugin. */
+const TOOLS_DIR = join(homedir(), '.voxcpm', 'tools');
+
+/**
+ * Resolve a `pip` executable (and a URL for bootstrapping it) across platforms.
+ * Used only to install CMake on Windows, where winget/brew/choco are often absent
+ * but Python + pip are available. Returns null when no usable pip is found.
+ */
+async function findPip(ctx) {
+  if (HOST_PLATFORM === 'win32') {
+    const candidates = [
+      ['py', ['-m', 'pip']],
+      ['python', ['-m', 'pip']],
+      ['pip', []],
+    ];
+    for (const [bin, pre] of candidates) {
+      const r = await probeToolRaw(ctx, [bin, ...pre, '--version']);
+      if (r.ok) return { bin, prefix: pre, version: r.detail };
+    }
+    return null;
+  }
+  // macOS / Linux: prefer python3, then python.
+  for (const bin of ['python3', 'python']) {
+    const r = await probeToolRaw(ctx, [bin, '-m', 'pip', '--version']);
+    if (r.ok) return { bin, prefix: ['-m', 'pip'], version: r.detail };
+  }
+  return null;
+}
+
+/**
+ * Low-level probe with an explicit argv array (no shell), used while bootstrap-
+ * ping pip. `ctx` is optional: when omitted, a subprocess service stored by the
+ * route (see createVoxcpmRoute) is used.
+ */
+async function probeToolRaw(ctx, argv) {
+  const sp = ctx && (ctx.subprocess || (ctx.get && ctx.get('subprocess')));
+  const sub = sp || (globalThis.__voxSubprocess || null);
+  if (!sub || !sub.spawn) return { ok: false, detail: 'subprocess 服务不可用' };
+  try {
+    const h = sub.spawn({
+      argv,
+      cwd: homedir(),
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 8192 }, stderr: { maxBytes: 8192 } },
+      graceMs: 60000,
+    });
+    const d = await h.done;
+    const out = ((collectText(h, 'stdout') || '') + ' ' + (collectText(h, 'stderr') || '')).trim();
+    if (!d || d.exitCode !== 0) return { ok: false, detail: out.slice(0, 160) || ('exit ' + (d && d.exitCode)) };
+    return { ok: true, detail: (out.split('\n')[0] || '').slice(0, 120) };
+  } catch (e) { return { ok: false, detail: String((e && e.message) || e).slice(0, 160) }; }
+}
 
 function sizeOkLocal(actual, expect) {
   return expect > 0 && actual >= expect * 0.95;
+}
+
+/**
+ * Locate a usable `cmake` executable, including the wheel installed by this
+ * plugin into ~/.voxcpm/tools. Returns the command string to invoke, or null.
+ */
+async function findCmakeCommand(ctx) {
+  const r = await probeToolRaw(ctx, sh('cmake --version'));
+  if (r.ok) return 'cmake';
+  if (HOST_PLATFORM === 'win32') {
+    // pip --target unpacks cmake/data/bin/cmake.exe (a real native binary).
+    // Do NOT use TOOLS_DIR/bin/cmake.exe — that is Python's launcher shim and
+    // fails with "No module named 'cmake'" when sys.path lacks the --target dir.
+    const exe = join(TOOLS_DIR, 'cmake', 'data', 'bin', 'cmake.exe');
+    if ((await fileSize(exe)) > 0) return shellQuote(exe);
+  }
+  return null;
+}
+
+/**
+ * Install CMake via pip into ~/.voxcpm/tools (Windows fallback when winget /
+ * brew are unavailable). Uses a private --target so no global install or
+ * elevation is required; the native binary in cmake/data/bin is used directly.
+ */
+async function installCmakeViaPip(ctx, state) {
+  const pip = await findPip(ctx);
+  if (!pip) throw new Error('未找到 pip：请先安装 Python（https://www.python.org/downloads/），再重试');
+  const sp = ctx && (ctx.subprocess || (ctx.get && ctx.get('subprocess')));
+  if (!sp || !sp.spawn) throw new Error('subprocess 服务不可用');
+
+  await mkdir(TOOLS_DIR, { recursive: true });
+  const pipArgs = [...pip.prefix, 'install', '--disable-pip-version-check', '--no-warn-script-location',
+    '--target', TOOLS_DIR, 'cmake>=3.21,<4'];
+  const argv = [pip.bin, ...pipArgs];
+  logLine(state, '安装 CMake（pip --target ' + TOOLS_DIR + '）…');
+  const h = sp.spawn({
+    argv,
+    cwd: homedir(),
+    stdio: { stdin: 'ignore', stdout: { maxBytes: 2 * 1048576 }, stderr: { maxBytes: 2 * 1048576 } },
+    graceMs: 10 * 60 * 1000,
+  });
+  const d = await h.done;
+  const out = (collectText(h, 'stdout') || '').trim();
+  const err = (collectText(h, 'stderr') || '').trim();
+  if (out) logLine(state, out.slice(-1200));
+  if (err) logLine(state, 'stderr: ' + err.slice(-1200));
+  if (!d || d.exitCode !== 0) {
+    throw new Error('pip 安装 CMake 失败（exit ' + (d && d.exitCode) + '）');
+  }
+  // Verify the wheel actually landed where we expect it. Fresh processes do
+  // not inherit PATH changes made by pip's wrapper, so resolve the absolute path.
+  const cmakeCmd = await findCmakeCommand(ctx);
+  if (!cmakeCmd) throw new Error('CMake 安装完成但未在 ' + TOOLS_DIR + ' 中找到可执行文件');
+  logLine(state, '✓ CMake 已安装到 ' + TOOLS_DIR);
+  return cmakeCmd;
 }
 
 // --------------------------- install state (persisted) ---------------------------
@@ -194,7 +333,7 @@ async function writeGenState(s) {
 // --------------------------- environment detection ---------------------------
 
 async function probeTool(ctx, argv, parse) {
-  const sp = ctx.subprocess || ctx.get('subprocess');
+  const sp = ctx && (ctx.subprocess || (ctx.get && ctx.get('subprocess')));
   if (!sp || !sp.spawn) return { ok: false, detail: 'subprocess 服务不可用' };
   try {
     const h = sp.spawn({
@@ -212,19 +351,25 @@ async function probeTool(ctx, argv, parse) {
 
 function parseCmakeVersion(out) {
   const m = String(out).match(/cmake version\s+([\d.]+)/i);
-  return m ? m[1] : String(out).split('\n')[0].slice(0, 40);
+  return m ? m[1] : '0';
 }
 
 async function detectDeps(ctx) {
+  globalThis.__voxSubprocess = ctx && (ctx.subprocess || (ctx.get && ctx.get('subprocess')));
   await loadConfig();
+  // Prefer a CMake installed by this plugin when it is not on the system PATH.
+  const localCmake = await findCmakeCommand(ctx);
   const modelDir = cfg.modelDir || DEFAULTS.modelDir;
   const baseLmPath = pathJoin(modelDir, cfg.baseLmFile || DEFAULTS.baseLmFile);
   const acousticPath = pathJoin(modelDir, cfg.acousticFile || DEFAULTS.acousticFile);
   const cliPath = cfg.cliPath || DEFAULTS.cliPath;
 
+  // `findCmakeCommand` returns a shell-quoted token; embed it in a shell command
+  // so the same representation works in both argv-based probes and `sh -c` builds.
+  const cmakeProbe = sh((localCmake || 'cmake') + ' --version');
   const [git, cmake, curl] = await Promise.all([
     probeTool(ctx, sh('git --version')),
-    probeTool(ctx, sh('cmake --version'), parseCmakeVersion),
+    probeTool(ctx, cmakeProbe, parseCmakeVersion),
     probeTool(ctx, sh('curl --version')),
   ]);
 
@@ -233,9 +378,17 @@ async function detectDeps(ctx) {
     const parts = String(cmake.detail).split('.').map(Number);
     if (parts[0] < 3 || (parts[0] === 3 && parts[1] < 21)) {
       cmake.ok = false;
-      cmake.detail = 'cmake ' + cmake.detail + ' 过旧，需 >=3.21（pip install --upgrade cmake）';
+      cmake.detail = 'cmake ' + cmake.detail + ' 过旧，需 >=3.21（可在安装向导中一键安装新版）';
     }
   }
+
+  // Platform-aware remediation hint: Windows has no brew/xcode-select, so show
+  // the CMake pip fallback; keep the familiar macOS commands there.
+  const toolHints = HOST_PLATFORM === 'win32'
+    ? 'Windows：可在「一键安装」中自动安装 CMake（通过 pip），或手动安装：pip install cmake'
+    : HOST_PLATFORM === 'darwin'
+      ? 'macOS：xcode-select --install 与 brew install git cmake curl'
+      : 'Linux：请用系统包管理器安装（例如 apt install git cmake curl）';
 
   const cliSize = await fileSize(cliPath);
   const baseSize = await fileSize(baseLmPath);
@@ -266,7 +419,7 @@ async function detectDeps(ctx) {
   if (!deps.baseLm.ok || !deps.acoustic.ok) missing.push('models');
 
   const ready = deps.cli.ok && deps.baseLm.ok && deps.acoustic.ok;
-  return { ready, deps, missing, config: cfg };
+  return { ready, deps, missing, hints: toolHints, platform: HOST_PLATFORM, config: cfg };
 }
 
 // --------------------------- background installer ---------------------------
@@ -295,12 +448,15 @@ async function runInstallSteps(ctx, state) {
         dl.push('curl -fL --retry 3 -C - -sS -o ' + shellQuote(acousticPath) + ' ' + shellQuote(URLS.acoustic));
       }
       if (dl.length > 1) cmds.push({ name: '下载 GGUF 模型', cmd: sh(dl.join(' && ')) });
+    } else if (step === 'cmake') {
+      // Dedicated step: install CMake into ~/.voxcpm/tools when it is missing.
+      cmds.push({ name: '安装 CMake', installCmake: true });
     } else if (step === 'cli') {
       const script =
         'test -d ' + shellQuote(repoDir) + ' || git clone --depth 1 ' + shellQuote(URLS.repo) + ' ' + shellQuote(repoDir) +
-        ' && cmake -S ' + shellQuote(repoDir) + ' -B ' + shellQuote(buildDir) + ' -DCMAKE_BUILD_TYPE=Release' +
-        ' && cmake --build ' + shellQuote(buildDir) + ' --target voxcpm2-cli -- -j';
-      cmds.push({ name: '编译 voxcpm2-cli', cmd: sh(script) });
+        ' && __VOX_CMAKE__ -S ' + shellQuote(repoDir) + ' -B ' + shellQuote(buildDir) + ' -DCMAKE_BUILD_TYPE=Release' +
+        ' && __VOX_CMAKE__ --build ' + shellQuote(buildDir) + ' --target voxcpm2-cli -- -j';
+      cmds.push({ name: '编译 voxcpm2-cli', cmd: sh(script), needsCmake: true });
     }
   }
 
@@ -310,13 +466,27 @@ async function runInstallSteps(ctx, state) {
     await writeInstallState(state); return;
   }
 
+  // Resolve CMake once: build commands use its absolute path so a pip-installed
+  // wheel under ~/.voxcpm/tools works even when it is not on the process PATH.
+  let cmakeCmd = null;
+  if (cmds.some((c) => c.needsCmake && !c.installCmake) || cmds.some((c) => c.installCmake)) {
+    cmakeCmd = await findCmakeCommand(ctx);
+  }
+
   for (const c of cmds) {
     state.currentStep = c.name;
     logLine(state, '开始：' + c.name);
     await writeInstallState(state);
     try {
+      if (c.installCmake) {
+        // Install only when still missing (a prior step may have provided it).
+        if (!cmakeCmd) cmakeCmd = await installCmakeViaPip(ctx, state);
+        logLine(state, '✓ 完成：' + c.name);
+        continue;
+      }
+      const argv = c.needsCmake ? c.cmd.map((a) => a === '__VOX_CMAKE__' ? (cmakeCmd || 'cmake') : a) : c.cmd;
       const h = sp.spawn({
-        argv: c.cmd,
+        argv,
         cwd: homedir(),
         stdio: { stdin: 'ignore', stdout: { maxBytes: 2 * 1048576 }, stderr: { maxBytes: 2 * 1048576 } },
         graceMs: 60 * 60 * 1000,
@@ -367,8 +537,8 @@ function startInstall(ctx, steps) {
   const state = blankInstallState();
   state.status = 'running';
   state.steps = Array.isArray(steps) && steps.length
-    ? steps.filter((s) => s === 'models' || s === 'cli')
-    : ['models', 'cli'];
+    ? steps.filter((s) => s === 'models' || s === 'cmake' || s === 'cli')
+    : ['models', 'cmake', 'cli'];
   state.startedAt = Date.now();
   logLine(state, '启动安装：' + state.steps.join(' + '));
   writeInstallState(state);

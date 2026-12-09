@@ -557,11 +557,25 @@ window.__ModuleLoader__.load({
       const missingSteps = setupData && setupData.missing ? (function () {
         const s = [];
         if (setupData.missing.indexOf('models') >= 0) s.push('models');
+        if (setupData.missing.indexOf('cmake') >= 0) s.push('cmake');
         if (setupData.missing.indexOf('cli') >= 0) s.push('cli');
         return s;
       })() : [];
 
-      const needTooling = setupData && setupData.missing && (setupData.missing.indexOf('git') >= 0 || setupData.missing.indexOf('cmake') >= 0 || setupData.missing.indexOf('curl') >= 0);
+      const missingTooling = setupData && setupData.missing ? setupData.missing.filter(function (t) { return t === 'git' || t === 'cmake' || t === 'curl'; }) : [];
+      const isWin = setupData && setupData.platform === 'win32';
+      // Build a platform-aware message: name only the tools actually missing and
+      // give the right install command (Windows pip fallback vs macOS brew).
+      const needToolingText = (function () {
+        if (!missingTooling.length) return '';
+        const label = { git: 'git', cmake: 'cmake', curl: 'curl' };
+        const names = missingTooling.map(function (t) { return label[t]; }).join(' / ');
+        let hint = setupData.hints || '';
+        if (isWin && missingTooling.indexOf('cmake') >= 0 && missingTooling.length === 1) {
+          hint = '点击「一键安装缺失组件」可自动安装（通过 pip），或手动运行：pip install cmake';
+        }
+        return '缺少 ' + names + '：请先在本机安装它们。' + (hint ? '（' + hint + '）' : '') + ' 安装完成后回来点「重新检测」。';
+      })();
 
       const progressCard = installState && installState.progress ? h('div', { key: 'progress', style: cardStyle },
         h('label', { style: labelStyle }, '下载进度'),
@@ -575,6 +589,7 @@ window.__ModuleLoader__.load({
 
       const logCard = installState && installState.logs && installState.logs.length ? h('div', { key: 'logs', style: cardStyle },
         h('label', { style: labelStyle }, '安装日志' + (installState.currentStep ? (' · 当前：' + installState.currentStep) : '')),
+        h('div', { style: hintStyle }, '提示：cmake 会自动安装到 ~/.voxcpm/tools，无需管理员权限。'),
         h('pre', {
           style: {
             margin: 0, maxHeight: '180px', overflow: 'auto', fontSize: '11px',
@@ -599,12 +614,12 @@ window.__ModuleLoader__.load({
             depRows
           ) : h('div', { style: hintStyle }, '点「重新检测」查看 git / cmake / curl / CLI / 模型的安装状态。')
         ),
-        needTooling ? h('div', {
+        needToolingText ? h('div', {
           style: {
             padding: '10px', borderRadius: '8px', fontSize: '12px', lineHeight: 1.6,
             background: 'rgba(198,40,40,0.08)', border: '1px solid rgba(198,40,40,0.35)',
           },
-        }, '缺少 git / cmake / curl：请先在本机安装它们（macOS: xcode-select --install 与 brew install cmake curl），再回来检测。') : null,
+        }, needToolingText) : null,
         h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' } },
           h('button', {
             onClick: function () { startInstall(missingSteps.length ? missingSteps : ['models', 'cli']); },
@@ -615,6 +630,10 @@ window.__ModuleLoader__.load({
             onClick: function () { startInstall(['models']); },
             disabled: installing, style: ghostBtn,
           }, '下载/补全模型'),
+          h('button', {
+            onClick: function () { startInstall(['cmake']); },
+            disabled: installing, style: ghostBtn,
+          }, '安装 CMake'),
           h('button', {
             onClick: function () { startInstall(['cli']); },
             disabled: installing, style: ghostBtn,
