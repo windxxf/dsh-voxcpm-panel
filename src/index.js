@@ -39,9 +39,17 @@ const DEFAULTS = {
 
 // Known exact byte sizes of the two GGUF files — used for integrity + progress.
 const MODEL_SIZES = { baseLm: 1727309920, acoustic: 1825096352 };
+// Model paths on Hugging Face. Several hosts are tried in order so the installer
+// still works where huggingface.co is unreachable (e.g. mainland China);
+// hf-mirror.com is a public mirror serving byte-identical files.
+const MODEL_PATHS = {
+  baseLm: '/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-BaseLM-Q8_0.gguf',
+  acoustic: '/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-Acoustic-F16.gguf',
+};
+const MODEL_HOSTS = ['https://huggingface.co', 'https://hf-mirror.com'];
 const URLS = {
-  baseLm: 'https://huggingface.co/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-BaseLM-Q8_0.gguf',
-  acoustic: 'https://huggingface.co/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-Acoustic-F16.gguf',
+  baseLm: MODEL_HOSTS[0] + MODEL_PATHS.baseLm,
+  acoustic: MODEL_HOSTS[0] + MODEL_PATHS.acoustic,
   repo: 'https://github.com/tc-mb/llama.cpp-omni.git',
 };
 
@@ -87,6 +95,20 @@ function pathJoin(dir, file) {
   if (!dir) return file;
   if (/^(\/|~|[A-Za-z]:)/.test(file)) return file;
   return dir.replace(/\/$/, '') + '/' + file;
+}
+
+// Build a shell command that downloads one model file, trying each configured
+// host in order. `-C -` resumes partial downloads; the mirrors serve identical
+// bytes, so resuming across hosts is safe. A host group's exit status is curl's,
+// so a failed host triggers the next via `||`; if all hosts fail the command
+// fails and the installer reports the error as before. `--connect-timeout`
+// bounds how long a blocked host can stall before the fallback kicks in.
+function buildModelDownload(path, modelPath) {
+  const attempts = MODEL_HOSTS.map((host) =>
+    '{ echo "下载源: ' + host + '"; curl -fL --retry 2 --connect-timeout 20 -C - -sS -o ' +
+    shellQuote(path) + ' ' + shellQuote(host + modelPath) + '; }'
+  );
+  return attempts.join(' || ');
 }
 
 async function loadConfig() {
@@ -440,12 +462,14 @@ async function runInstallSteps(ctx, state) {
   for (const step of state.steps) {
     if (step === 'models') {
       const dl = ['mkdir -p ' + shellQuote(modelDir)];
-      // -C - = resume; only run for files that are missing/incomplete.
+      // Only run for files that are missing/incomplete. Each download tries
+      // huggingface.co first, then hf-mirror.com, so a blocked primary host
+      // no longer aborts the whole install (exit 28).
       if (!sizeOkLocal(baseSize, MODEL_SIZES.baseLm)) {
-        dl.push('curl -fL --retry 3 -C - -sS -o ' + shellQuote(baseLmPath) + ' ' + shellQuote(URLS.baseLm));
+        dl.push(buildModelDownload(baseLmPath, MODEL_PATHS.baseLm));
       }
       if (!sizeOkLocal(acouSize, MODEL_SIZES.acoustic)) {
-        dl.push('curl -fL --retry 3 -C - -sS -o ' + shellQuote(acousticPath) + ' ' + shellQuote(URLS.acoustic));
+        dl.push(buildModelDownload(acousticPath, MODEL_PATHS.acoustic));
       }
       if (dl.length > 1) cmds.push({ name: '下载 GGUF 模型', cmd: sh(dl.join(' && ')) });
     } else if (step === 'cmake') {
