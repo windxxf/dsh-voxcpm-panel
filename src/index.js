@@ -41,12 +41,14 @@ const DEFAULTS = {
 const MODEL_SIZES = { baseLm: 1727309920, acoustic: 1825096352 };
 // Model paths on Hugging Face. Several hosts are tried in order so the installer
 // still works where huggingface.co is unreachable (e.g. mainland China);
-// hf-mirror.com is a public mirror serving byte-identical files.
+// hf-mirror.com is a public mirror serving byte-identical files. The mirror is
+// listed FIRST: on networks where huggingface.co is blocked, trying it first
+// stalls every install for ~20s (curl exit 28) before the fallback ever runs.
 const MODEL_PATHS = {
   baseLm: '/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-BaseLM-Q8_0.gguf',
   acoustic: '/DennisHuang648/VoxCPM2-GGUF/resolve/main/VoxCPM2-Acoustic-F16.gguf',
 };
-const MODEL_HOSTS = ['https://huggingface.co', 'https://hf-mirror.com'];
+const MODEL_HOSTS = ['https://hf-mirror.com', 'https://huggingface.co'];
 const URLS = {
   baseLm: MODEL_HOSTS[0] + MODEL_PATHS.baseLm,
   acoustic: MODEL_HOSTS[0] + MODEL_PATHS.acoustic,
@@ -105,7 +107,7 @@ function pathJoin(dir, file) {
 // bounds how long a blocked host can stall before the fallback kicks in.
 function buildModelDownload(path, modelPath) {
   const attempts = MODEL_HOSTS.map((host) =>
-    '{ echo "下载源: ' + host + '"; curl -fL --retry 2 --connect-timeout 20 -C - -sS -o ' +
+    '{ echo "下载源: ' + host + '"; curl -fL --retry 1 --connect-timeout 12 -C - -sS -o ' +
     shellQuote(path) + ' ' + shellQuote(host + modelPath) + '; }'
   );
   return attempts.join(' || ');
