@@ -1,0 +1,48 @@
+{
+  "name": "dsh-voxcpm-panel",
+  "version": "1.0.16",
+  "type": "module",
+  "description": "VoxCPM 语音克隆侧边栏面板 — 在本机调用 VoxCPM2 做语音设计/声音克隆，支持参考音频与音色控制，生成音频在面板内播放与下载",
+  "description.en": "Sidebar panel for VoxCPM2 speech synthesis and voice cloning: design a voice, clone from your own reference audio, control style, and play/download generated speech — all running locally.",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "voxcpm",
+    "tts",
+    "voice-clone"
+  ],
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/windxxf/dsh-voxcpm-panel.git"
+  },
+  "engines": {
+    "dsh": ">=0.2.1-rc.2"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./client": "./src/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "src/index.js",
+    "src/client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  }
+}
